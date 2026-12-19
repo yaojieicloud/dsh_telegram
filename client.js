@@ -109,6 +109,7 @@ window.__ModuleLoader__.load({
       .tgv-dlacts { display: flex; gap: 8px; margin-top: 8px; }
       .tgv-dlact { background: var(--dsw-alias-bg-layer-2, #202b36); border: none; border-radius: 6px; color: var(--dsw-alias-label-primary, #f5f5f5); font-size: 12px; padding: 4px 10px; cursor: pointer; }
       .tgv-dlact:hover { background: var(--dsw-alias-bg-layer-1, #141d27); }
+      .tgv-dlact:disabled { opacity: 0.4; cursor: default; }
       .tgv-dlempty { margin: 40px auto; text-align: center; color: var(--dsw-alias-label-secondary, #708499); font-size: 13px; }
       .tgv-dlbadge { position: absolute; top: 2px; right: 2px; min-width: 14px; height: 14px; border-radius: 7px; background: #f05353; color: #fff; font-size: 10px; line-height: 14px; text-align: center; padding: 0 3px; }
       .tgv-rail { border-right: 1px solid var(--dsw-alias-border-l1, #101921); display: flex; flex-direction: column; align-items: center; padding: 8px 0; gap: 4px; overflow-y: auto; }
@@ -396,7 +397,10 @@ window.__ModuleLoader__.load({
             key: m.id,
             onClick: () => {
               if (isVid) setPlayingId((p) => (p === m.id ? null : m.id));
-              else onExpand(m);
+              else {
+                const imgs = ms.filter((x) => mediaKind(x) === "image");
+                onExpand(m, imgs, imgs.indexOf(m));
+              }
             },
           },
           playing
@@ -421,18 +425,20 @@ window.__ModuleLoader__.load({
           isVid && !playing && dl[m.id] === "done"
             ? h("span", { className: "tgv-local", title: "已下载，播放走本地缓存" }, ic("check", 12, "#fff"), "本地")
             : null,
-          h(
-            "button",
-            {
-              className: "tgv-dlbtn",
-              title: "下载",
-              onClick: (e) => {
-                e.stopPropagation();
-                onDownload(m);
-              },
-            },
-            ic("download", 14, "#fff")
-          )
+          isVid
+            ? h(
+                "button",
+                {
+                  className: "tgv-dlbtn",
+                  title: "下载",
+                  onClick: (e) => {
+                    e.stopPropagation();
+                    onDownload(m);
+                  },
+                },
+                ic("download", 14, "#fff")
+              )
+            : null
         );
       };
       const inner = [
@@ -875,19 +881,18 @@ window.__ModuleLoader__.load({
       };
 
       /** 弹出播放/看图（全屏查看器） */
-      const onExpand = (m) => {
+      const onExpand = (m, list, gi) => {
         if (!chatId) return;
         const kind = mediaKind(m);
+        const glist = list && list.length ? list : [m];
+        const gidx = gi != null ? gi : 0;
         const local = localBy[chatId + ":" + m.id];
-        if (local && kind !== "image") {
-          setViewer({ url: API + "/file?path=" + encodeURIComponent(local), kind, msg: m });
+        if (kind === "image") {
+          setViewer({ list: glist, gi: gidx, loading: true, msg: m });
           return;
         }
-        if (kind === "image") {
-          setViewer({ loading: true, msg: m });
-          getJson(`/media?chat=${chatId}&id=${m.id}`)
-            .then((r) => setViewer({ url: API + "/file?path=" + encodeURIComponent(r.path), kind: "image", msg: m }))
-            .catch((e) => setViewer({ error: String(e), msg: m }));
+        if (local) {
+          setViewer({ url: API + "/file?path=" + encodeURIComponent(local), kind, msg: m });
           return;
         }
         setViewer({
@@ -900,6 +905,46 @@ window.__ModuleLoader__.load({
       const inThread = thread != null;
       const viewMsgs = inThread ? threadRows : msgs;
       const viewChat = inThread ? threadChat : chatId;
+
+      // 查看器组内翻页：当前图加载原图（缓存优先）
+      useEffect(() => {
+        if (!viewer || !viewer.list) return;
+        const cur = viewer.list[viewer.gi];
+        if (!cur || mediaKind(cur) !== "image") return;
+        let on = true;
+        getJson(`/media?chat=${viewChat}&id=${cur.id}`)
+          .then((r) => {
+            if (on)
+              setViewer((v) =>
+                v && v.list === viewer.list && v.gi === viewer.gi
+                  ? { ...v, url: API + "/file?path=" + encodeURIComponent(r.path), kind: "image", loading: false, msg: cur }
+                  : v
+              );
+          })
+          .catch((e) => {
+            if (on)
+              setViewer((v) =>
+                v && v.list === viewer.list && v.gi === viewer.gi ? { ...v, error: String(e), loading: false } : v
+              );
+          });
+        return () => {
+          on = false;
+        };
+      }, [viewer && viewer.list, viewer && viewer.gi, viewChat]);
+
+      // 键盘：左右翻图、Esc 关
+      useEffect(() => {
+        if (!viewer || !viewer.list || viewer.list.length < 2) return;
+        const onKey = (e) => {
+          if (e.key === "ArrowLeft")
+            setViewer((v) => (v && v.gi > 0 ? { ...v, gi: v.gi - 1, loading: true, error: null } : v));
+          if (e.key === "ArrowRight")
+            setViewer((v) => (v && v.gi < v.list.length - 1 ? { ...v, gi: v.gi + 1, loading: true, error: null } : v));
+          if (e.key === "Escape") setViewer(null);
+        };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+      }, [viewer && viewer.list, viewer && viewer.gi]);
       const oldest = msgs.length ? msgs[0].id : null;
 
       return h(
@@ -1141,6 +1186,27 @@ window.__ModuleLoader__.load({
                   "div",
                   { className: "bar" },
                   h("span", null, viewer.msg ? "#" + viewer.msg.id : ""),
+                  viewer.list && viewer.list.length > 1
+                    ? h(
+                        "span",
+                        { style: { display: "inline-flex", alignItems: "center", gap: 6 } },
+                        h(
+                          "button",
+                          { className: "tgv-dlact", disabled: viewer.gi <= 0, onClick: () => setViewer((v) => ({ ...v, gi: v.gi - 1, loading: true, error: null })) },
+                          "上一张"
+                        ),
+                        h(
+                          "span",
+                          { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary, #708499)" } },
+                          viewer.gi + 1 + " / " + viewer.list.length
+                        ),
+                        h(
+                          "button",
+                          { className: "tgv-dlact", disabled: viewer.gi >= viewer.list.length - 1, onClick: () => setViewer((v) => ({ ...v, gi: v.gi + 1, loading: true, error: null })) },
+                          "下一张"
+                        )
+                      )
+                    : null,
                   viewer.msg
                     ? h("button", { className: "tgv-more", onClick: () => onPlayVlc(viewer.msg) }, "VLC")
                     : null,
