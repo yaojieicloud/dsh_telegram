@@ -471,6 +471,7 @@ async def _worker_main():
                         fut = asyncio.ensure_future(cl.download_media(msg, file=p))
                         last = -1
                         idle = 0
+                        cancelled = False
                         while not fut.done():
                             await asyncio.sleep(10)
                             try:
@@ -492,11 +493,19 @@ async def _worker_main():
                                         _VPAUSE["fails"] = 0
                                         _wlog("  video queue paused 600s (node throttling big transfers)")
                                 fut.cancel()
-                                # 不重连（opentele 断连重连会挂死 worker）：拉黑该 mid，worker 拿下一个
+                                cancelled = True
+                                ok = False
+                                # 不重连不 wait：cancel 对卡死协程不生效，wait 它等于陪葬 worker
+                                try:
+                                    if os.path.exists(p):
+                                        os.remove(p)
+                                except OSError:
+                                    pass
                                 break
                         # 总上限按文件体量估（300KB/s 假设），地板 10 分钟天花板 40 分钟
-                        _cap = int(min(2400, max(600, _msg_size(msg) / 300000))) if _msg_size(msg) else 600
-                        await asyncio.wait_for(fut, _cap)
+                        if not cancelled:
+                            _cap = int(min(2400, max(600, _msg_size(msg) / 300000))) if _msg_size(msg) else 600
+                            await asyncio.wait_for(fut, _cap)
                 except Exception:
                     ok = False
                     try:
