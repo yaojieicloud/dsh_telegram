@@ -107,7 +107,7 @@ window.__ModuleLoader__.load({
       .tgv-dlbar { height: 5px; border-radius: 3px; background: var(--dsw-alias-bg-layer-2, #202b36); overflow: hidden; margin-top: 8px; }
       .tgv-dlfill { height: 100%; background: var(--dsw-alias-brand-primary, #2aabee); transition: width .3s; }
       .tgv-dlacts { display: flex; gap: 8px; margin-top: 8px; }
-      .tgv-dlact { background: var(--dsw-alias-bg-layer-2, #202b36); border: none; border-radius: 8px; color: var(--dsw-alias-label-primary, #f5f5f5); font-size: 12px; padding: 5px 12px; cursor: pointer; }
+      .tgv-dlact { background: var(--dsw-alias-bg-layer-2, #202b36); border: none; border-radius: 6px; color: var(--dsw-alias-label-primary, #f5f5f5); font-size: 12px; padding: 4px 10px; cursor: pointer; }
       .tgv-dlact:hover { background: var(--dsw-alias-bg-layer-1, #141d27); }
       .tgv-dlempty { margin: 40px auto; text-align: center; color: var(--dsw-alias-label-secondary, #708499); font-size: 13px; }
       .tgv-dlbadge { position: absolute; top: 2px; right: 2px; min-width: 14px; height: 14px; border-radius: 7px; background: #f05353; color: #fff; font-size: 10px; line-height: 14px; text-align: center; padding: 0 3px; }
@@ -172,8 +172,8 @@ window.__ModuleLoader__.load({
       .tgv-corner { position: absolute; top: 8px; right: 8px; display: flex; gap: 6px; z-index: 2; }
       .tgv-corner button { background: var(--dsw-alias-bg-overlay, rgba(0,0,0,.55)); border: none; border-radius: 8px; padding: 6px; cursor: pointer; color: #fff; display: inline-flex; }
       .tgv-corner button:hover { background: rgba(0,0,0,.75); }
-      .tgv-dlbtn { position: absolute; right: 8px; bottom: 8px; background: var(--dsw-alias-brand-primary, #2aabee); color: #fff; border: none; border-radius: 8px; padding: 6px 10px; cursor: pointer; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; z-index: 2; }
-      .tgv-dlbtn:hover { filter: brightness(1.1); }
+      .tgv-dlbtn { position: absolute; right: 8px; bottom: 8px; background: rgba(0, 0, 0, 0.55); color: #fff; border: none; border-radius: 8px; padding: 6px; cursor: pointer; display: inline-flex; align-items: center; z-index: 2; }
+      .tgv-dlbtn:hover { background: rgba(0, 0, 0, 0.75); }
       .tgv-player video { width: 100%; max-height: 70vh; object-fit: contain; background: #000; border-radius: 8px; display: block; }
       .tgv-photo { border-radius: 8px; overflow: hidden; display: block; cursor: pointer; border: 1px solid var(--dsw-alias-border-l1, #22303c); width: 100%; }
       .tgv-photo img { display: block; width: 100%; height: auto; max-height: 70vh; object-fit: contain; background: var(--dsw-alias-bg-layer-2, #1a242e); }
@@ -377,25 +377,43 @@ window.__ModuleLoader__.load({
     };
 
     /** 相册组合气泡：grouped_id 相同的连续媒体消息拼一张网格（官方版式） */
-    const Album = ({ ms, chatId, onExpand, onDownload, prevMsg }) => {
+    const Album = ({ ms, chatId, onExpand, onDownload, srcOf, prevMsg }) => {
       const n = ms.length;
+      const [playingId, setPlayingId] = useState(null);
       const sep =
         !prevMsg || new Date(prevMsg.date).toDateString() !== new Date(ms[0].date).toDateString();
       const cap = (ms.find((m) => m.text) || {}).text;
       const last = ms[ms.length - 1];
-      const cell = (m) =>
-        h(
+      const cell = (m) => {
+        const isVid = mediaKind(m) === "video";
+        const playing = isVid && playingId === m.id;
+        return h(
           "div",
-          { className: "cell", key: m.id, onClick: () => onExpand(m) },
-          h("img", {
-            src: API + "/thumbimg?chat=" + chatId + "&id=" + m.id,
-            loading: "lazy",
-            alt: "",
-            onError: (e) => {
-              e.target.style.display = "none";
+          {
+            className: "cell",
+            key: m.id,
+            onClick: () => {
+              if (isVid) setPlayingId((p) => (p === m.id ? null : m.id));
+              else onExpand(m);
             },
-          }),
-          mediaKind(m) === "video"
+          },
+          playing
+            ? h("video", {
+                src: srcOf(m, chatId),
+                controls: true,
+                autoPlay: true,
+                preload: "auto",
+                style: { width: "100%", display: "block", background: "#000" },
+              })
+            : h("img", {
+                src: API + "/thumbimg?chat=" + chatId + "&id=" + m.id,
+                loading: "lazy",
+                alt: "",
+                onError: (e) => {
+                  e.target.style.display = "none";
+                },
+              }),
+          isVid && !playing
             ? h("div", { className: "play" }, h("span", null, ic("play", 20, "#fff")))
             : null,
           h(
@@ -411,6 +429,7 @@ window.__ModuleLoader__.load({
             ic("download", 14, "#fff")
           )
         );
+      };
       const inner = [
         h(
           "div",
@@ -809,6 +828,14 @@ window.__ModuleLoader__.load({
           .catch((e) => showToast("VLC 播放失败：" + e));
       };
 
+      const srcOf = (m, cid) => {
+        const c = cid ?? chatId;
+        const local = localBy[c + ":" + m.id];
+        return local
+          ? API + "/file?path=" + encodeURIComponent(local)
+          : API + "/stream?chat=" + c + "&id=" + m.id;
+      };
+
       const onPlayVlcPath = (path) => {
         postJson("/play", { path })
           .then(() => showToast("已交给 VLC"))
@@ -1039,7 +1066,7 @@ window.__ModuleLoader__.load({
                     buildItems(viewMsgs).map((it) =>
                       it.single
                         ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onPlayVlc, onThread, key: it.single.id })
-                        : h(Album, { ms: it.ms, chatId: viewChat, onExpand, onDownload, prevMsg: it.prevMsg })
+                        : h(Album, { ms: it.ms, chatId: viewChat, onExpand, onDownload, srcOf, prevMsg: it.prevMsg })
                     ),
                     !inThread && oldest
                       ? h("button", { className: "tgv-more", onClick: () => loadMsgs(chatId, oldest, topic === "all" ? null : topic), disabled: loading }, loading ? "加载中…" : "加载更早")
