@@ -816,6 +816,20 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/prefetch":
                 cid = int(q["chat"][0])
                 self._send(_pf_state(cid) or {"state": "none"})
+            elif u.path == "/prefetch/summary":
+                run = done = tm = ti = td = 0
+                with _PQ_LOCK:
+                    states = [dict(v) for v in _PREFETCH.values()]
+                for st in states:
+                    if st.get("state") == "running":
+                        run += 1
+                    if st.get("state") == "done":
+                        done += 1
+                    if st.get("state") in ("done", "running", "error"):
+                        tm += st.get("msgs", 0)
+                        ti += st.get("imgs", 0)
+                        td += st.get("imgsDone", 0)
+                self._send({"chats": len(states), "running": run, "done": done, "msgs": tm, "imgs": ti, "imgsDone": td})
             elif u.path == "/cache/scope":
                 self._send({"ids": _scope_ids(), "defaultTitles": DEFAULT_SCOPE_TITLES})
             elif u.path == "/avatar":
