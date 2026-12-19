@@ -86,6 +86,29 @@ def _dir_bytes(d, suffix=None, prefix=None):
 _MEDIA_EXTS = ("", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4")
 
 
+def _msg_size(msg):
+    """消息媒体字节数（Video/Document/photo 各形状兼容）。"""
+    md = getattr(msg, "media", None)
+    if md is None:
+        return 0
+    v = getattr(md, "size", None)
+    if v:
+        try:
+            return int(v)
+        except Exception:
+            pass
+    for sub in ("video", "document"):
+        o = getattr(md, sub, None)
+        if o is not None:
+            s = getattr(o, "size", None)
+            if s:
+                try:
+                    return int(s)
+                except Exception:
+                    pass
+    return 0
+
+
 def _media_existing(cid, mid):
     """telethon 落盘会自动补扩展名；按候选扩展名找已缓存的原图/原片。"""
     base = os.path.join(CACHE, f"{cid}_{mid}")
@@ -438,7 +461,9 @@ async def _worker_main():
                             if idle >= 120:
                                 fut.cancel()
                                 break
-                        await asyncio.wait_for(fut, 2400)
+                        # 总上限按文件体量估（300KB/s 假设），地板 10 分钟天花板 40 分钟
+                        _cap = int(min(2400, max(600, _msg_size(msg) / 300000))) if _msg_size(msg) else 600
+                        await asyncio.wait_for(fut, _cap)
                 except Exception:
                     ok = False
                     try:
