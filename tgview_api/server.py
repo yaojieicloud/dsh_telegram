@@ -113,6 +113,22 @@ def _cache_stats():
     }
 
 
+# stats 10 秒缓存：翻页 job 多时 GIL 紧，端点别现算现等
+_STATS_MEM = {"t": 0.0, "v": None}
+
+
+def _cache_stats_cached():
+    now = _time.time()
+    if _STATS_MEM["v"] is None or now - _STATS_MEM["t"] > 60:
+        _STATS_MEM["v"] = _cache_stats()
+        _STATS_MEM["t"] = now
+    return _STATS_MEM["v"]
+
+
+# 并发翻页 job 上限：别让 58 个 job 一起挤主 loop 和 GIL
+_PF_SEM = threading.Semaphore(4)
+
+
 def _evict_streams_to_cap():
     """LRU：最旧的流缓存先删，直到总量低于上限。返回删除数。"""
     try:
@@ -262,6 +278,7 @@ def _maybe_prefetch(client, cid, force=False):
 
 def _pf_job(cid):
     """逐页翻全量消息写镜像；图片消息入并行队列落缓存。"""
+    _PF_SEM.acquire()
     try:
         cl = get_client()
         before = None
@@ -272,7 +289,15 @@ def _pf_job(cid):
             if before:
                 kw["offset_id"] = before
                 kw["max_id"] = before
-            msgs = list(call(cl.get_messages(PeerChannel(cid), **kw), 120) or [])
+            msgs = []
+            for _try in range(2):
+                try:
+                    msgs = list(call(cl.get_messages(PeerChannel(cid), **kw), 120) or [])
+                    break
+                except Exception:
+                    if _try == 1:
+                        raise
+                    _time.sleep(3)
             if not msgs:
                 break
             rows = [msg_row(m, None) for m in msgs]
@@ -304,6 +329,8 @@ def _pf_job(cid):
         _pf_update(cid, state="done", doneTs=_time.time())
     except Exception as exc:
         _pf_update(cid, state="error", message=f"{type(exc).__name}: {exc}"[:200])
+    finally:
+        _PF_SEM.release()
 
 
 _PFV = {}
@@ -326,6 +353,7 @@ def _pfv_update(cid, **kw):
 
 def _pfjob_videos(cid):
     """整群视频预抓：翻全量消息，视频消息入并行队列落缓存。"""
+    _PF_SEM.acquire()
     try:
         cl = get_client()
         before = None
@@ -336,7 +364,15 @@ def _pfjob_videos(cid):
             if before:
                 kw["offset_id"] = before
                 kw["max_id"] = before
-            msgs = list(call(cl.get_messages(PeerChannel(cid), **kw), 120) or [])
+            msgs = []
+            for _try in range(2):
+                try:
+                    msgs = list(call(cl.get_messages(PeerChannel(cid), **kw), 120) or [])
+                    break
+                except Exception:
+                    if _try == 1:
+                        raise
+                    _time.sleep(3)
             if not msgs:
                 break
             total += len(msgs)
@@ -359,6 +395,8 @@ def _pfjob_videos(cid):
         _pfv_update(cid, state="done", doneTs=_time.time())
     except Exception as exc:
         _pfv_update(cid, state="error", message=f"{type(exc).__name}: {exc}"[:200])
+    finally:
+        _PF_SEM.release()
 
 
 async def _worker_main():
@@ -903,7 +941,7 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/downloads":
                 self._send(sorted(TASKS.values(), key=lambda t: -t.get("created", 0)))
             elif u.path == "/cache/stats":
-                self._send(_cache_stats())
+                self._send(_cache_stats_cached())
             elif u.path == "/prefetch":
                 cid = int(q["chat"][0])
                 self._send(_pf_state(cid) or {"state": "none"})
