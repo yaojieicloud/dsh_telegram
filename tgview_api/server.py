@@ -226,15 +226,16 @@ def _pf_update(cid, **kw):
         return dict(st)
 
 
-def _maybe_prefetch(client, cid):
+def _maybe_prefetch(client, cid, force=False):
     """范围内频道打开后自动预抓（文字+图片），6 小时内不重复。"""
     st = _pf_state(cid)
     if st and st.get("state") == "running":
         return
-    mir = _mirror_load(cid)
-    last = float(mir.get("_pf_ts") or 0)
-    if _time.time() - last < 6 * 3600:
-        return
+    if not force:
+        mir = _mirror_load(cid)
+        last = float(mir.get("_pf_ts") or 0)
+        if _time.time() - last < 6 * 3600:
+            return
     threading.Thread(target=_pf_job, args=(cid,), daemon=True).start()
 
 
@@ -1113,6 +1114,24 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 removed = _evict_streams_to_cap()
             self._send({"removed": removed, "stats": _cache_stats()})
+        elif u.path == "/prefetch":
+            if body.get("all"):
+                kicked = []
+                ds = call(client.get_dialogs(limit=200))
+                n = 0
+                for d in ds:
+                    n += 1
+                    rid = d.entity.id
+                    if _chat_in_scope(client, rid):
+                        _maybe_prefetch(client, rid, force=True)
+                        kicked.append(rid)
+                self._send({"kicked": kicked, "dialogs": n})
+            else:
+                cid = int(body.get("chat", 0))
+                if cid:
+                    _maybe_prefetch(client, cid, force=bool(body.get("force")))
+                self._send({"ok": True, "state": _pf_state(cid) if cid else None})
+            return
         elif u.path == "/play":
             path = body.get("path")
             chat, mid = body.get("chat"), body.get("id")
