@@ -1035,6 +1035,11 @@ class Handler(BaseHTTPRequestHandler):
                 os.makedirs(STREAM_DIR, exist_ok=True)
                 cache_path = os.path.join(STREAM_DIR, f"{cid}_{mid}.mp4")
                 meta_path = cache_path + ".meta"
+                # 预抓/下载落盘的原片也认：命中直接本地服务
+                mp = _media_existing(cid, mid)
+                if mp:
+                    self._serve_file(mp, mime)
+                    return
                 # 缓存命中：直接本地盘服务，全程不碰网络——频道被封/链路断了也照播
                 if os.path.exists(cache_path) and os.path.exists(meta_path):
                     try:
