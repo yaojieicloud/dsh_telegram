@@ -112,6 +112,7 @@ window.__ModuleLoader__.load({
       .tgv-dlact { background: var(--dsw-alias-bg-layer-2, #202b36); border: none; border-radius: 6px; color: var(--dsw-alias-label-primary, #f5f5f5); font-size: 12px; padding: 4px 10px; cursor: pointer; }
       .tgv-dlact:hover { background: var(--dsw-alias-bg-layer-1, #141d27); }
       .tgv-dlact:disabled { opacity: 0.4; cursor: default; }
+      .tgv-pfpill { font-size: 11px; color: var(--dsw-alias-label-secondary, #708499); background: var(--dsw-alias-bg-layer-2, #202b36); border-radius: 8px; padding: 2px 8px; align-self: center; white-space: nowrap; }
       .tgv-dlempty { margin: 40px auto; text-align: center; color: var(--dsw-alias-label-secondary, #708499); font-size: 13px; }
       .tgv-dlbadge { position: absolute; top: 2px; right: 2px; min-width: 14px; height: 14px; border-radius: 7px; background: #f05353; color: #fff; font-size: 10px; line-height: 14px; text-align: center; padding: 0 3px; }
       .tgv-rail { border-right: 1px solid var(--dsw-alias-border-l1, #101921); display: flex; flex-direction: column; align-items: center; padding: 8px 0; gap: 4px; overflow-y: auto; }
@@ -878,6 +879,29 @@ window.__ModuleLoader__.load({
       const [cacheStats, setCacheStats] = useState(null);
       const [scopeOpen, setScopeOpen] = useState(false);
       const [scopeCheck, setScopeCheck] = useState([]);
+      const [pf, setPf] = useState(null);
+      useEffect(() => {
+        if (!chatId) {
+          setPf(null);
+          return;
+        }
+        let on = true;
+        let timer = null;
+        const poll = () => {
+          getJson(`/prefetch?chat=${chatId}`)
+            .then((st) => {
+              if (!on) return;
+              setPf(st);
+              if (st && st.state === "running") timer = setTimeout(poll, 4000);
+            })
+            .catch(() => {});
+        };
+        poll();
+        return () => {
+          on = false;
+          if (timer) clearTimeout(timer);
+        };
+      }, [chatId]);
       const refreshStats = useCallback(() => {
         getJson("/cache/stats").then(setCacheStats).catch(() => {});
       }, []);
@@ -1118,6 +1142,13 @@ window.__ModuleLoader__.load({
                     h("div", { className: "nm" }, chat.title),
                     h("div", { className: "sub" }, channel ? `${channel.participants ?? "?"} 位成员` : "")
                   ),
+                  pf && pf.state === "running"
+                    ? h(
+                        "span",
+                        { className: "tgv-pfpill", title: "后台预抓文字+图片中" },
+                        "预抓 " + (pf.msgs || 0) + " 文 " + (pf.imgsDone || 0) + "/" + (pf.imgs || 0) + " 图"
+                      )
+                    : null,
                   h("div", { className: "tgv-grow" }),
                   h(
                     "button",

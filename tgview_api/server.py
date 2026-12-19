@@ -204,41 +204,148 @@ def _load_tasks():
         pass
 
 
-def _worker():
+WORKERS = 5
+_PREFETCH = {}
+_PQ_LOCK = threading.Lock()
+_MIRROR_LOCK = threading.Lock()
+
+
+def _pf_state(cid):
+    with _PQ_LOCK:
+        st = _PREFETCH.get(cid)
+        return dict(st) if st else None
+
+
+def _pf_update(cid, **kw):
+    with _PQ_LOCK:
+        st = _PREFETCH.setdefault(
+            cid,
+            {"state": "running", "msgs": 0, "imgs": 0, "imgsDone": 0, "started": _time.time()},
+        )
+        st.update(kw)
+        return dict(st)
+
+
+def _maybe_prefetch(client, cid):
+    """范围内频道打开后自动预抓（文字+图片），6 小时内不重复。"""
+    st = _pf_state(cid)
+    if st and st.get("state") == "running":
+        return
+    mir = _mirror_load(cid)
+    last = float(mir.get("_pf_ts") or 0)
+    if _time.time() - last < 6 * 3600:
+        return
+    threading.Thread(target=_pf_job, args=(cid,), daemon=True).start()
+
+
+def _pf_job(cid):
+    """逐页翻全量消息写镜像；图片消息入并行队列落缓存。"""
+    try:
+        cl = get_client()
+        before = None
+        total = 0
+        imgs = 0
+        while total < 3000:
+            kw = {"limit": 100}
+            if before:
+                kw["offset_id"] = before
+                kw["max_id"] = before
+            msgs = list(call(cl.get_messages(PeerChannel(cid), **kw), 120) or [])
+            if not msgs:
+                break
+            rows = [msg_row(m, None) for m in msgs]
+            with _MIRROR_LOCK:
+                mir = _mirror_load(cid)
+                store = mir.setdefault("msgs", {})
+                old = {r["id"]: r for r in (store.get("all") or [])}
+                for r in rows:
+                    old[r["id"]] = r
+                store["all"] = [old[k] for k in sorted(old)][-3000:]
+                mir["msgs"] = store
+                mir["_pf_ts"] = _time.time()
+                _mirror_save(cid, mir)
+            total += len(rows)
+            page_imgs = []
+            for m in msgs:
+                media = getattr(m, "media", None)
+                mk = type(media).__name__ if media is not None else ""
+                if mk == "MessageMediaPhoto":
+                    p = os.path.join(CACHE, f"{cid}_{m.id}")
+                    if not (os.path.exists(p) and os.path.getsize(p) > 0):
+                        page_imgs.append(m.id)
+            imgs += len(page_imgs)
+            _pf_update(cid, msgs=total, imgs=imgs)
+            for mid in page_imgs:
+                _q.put({"kind": "pfimg", "chat": cid, "mid": mid})
+            before = min(m.id for m in msgs)
+            if len(msgs) < 100:
+                break
+        _pf_update(cid, state="done", doneTs=_time.time())
+    except Exception as exc:
+        _pf_update(cid, state="error", message=f"{type(exc).__name}: {exc}"[:200])
+
+
+async def _worker_main():
+    """独立连接 worker：自有 loop + 自有 telethon client，5 路真并行。"""
+    from opentele2.tl import TelegramClient as OpenteleClient
+    from opentele2.api import API
+
+    with open(SKILL_SESSION, "r", encoding="utf-8") as f:
+        s = f.read().strip()
+    cl = OpenteleClient(StringSession(s), api=API.TelegramDesktop, proxy=detect_proxy())
+    await cl.connect()
     while True:
-        tid = _q.get()
-        t = TASKS.get(tid)
-        if not t:
-            continue
-        t["status"] = "downloading"
-        t["progress"] = 0
-        _save_tasks()
+        t = await asyncio.to_thread(_q.get)
+        kind = t.get("kind")
+        task = None
         try:
-            client = get_client()
-            msg = call(client.get_messages(PeerChannel(t["chat"]), ids=t["mid"]), 60)
-            out = t.get("out") or CACHE
-            os.makedirs(out, exist_ok=True)
-            target = os.path.join(out, t["name"])
+            if kind == "pfimg":
+                cid, mid = t.get("chat"), t.get("mid")
+                p = os.path.join(CACHE, f"{cid}_{mid}")
+                if not (os.path.exists(p) and os.path.getsize(p) > 0):
+                    msg = await cl.get_messages(PeerChannel(cid), ids=mid)
+                    await cl.download_media(msg, file=p)
+                st = _pf_state(cid) or {}
+                _pf_update(cid, imgsDone=(st.get("imgsDone") or 0) + 1)
+            else:
+                task = TASKS.get(t["id"])
+                if not task:
+                    continue
+                task["status"] = "downloading"
+                task["progress"] = 0
+                _save_tasks()
+                msg = await cl.get_messages(PeerChannel(task["chat"]), ids=task["mid"])
+                out = task.get("out") or CACHE
+                os.makedirs(out, exist_ok=True)
+                target = os.path.join(out, task["name"])
 
-            def cb(cur, total, _t=t):
-                _t["done"] = cur
-                _t["total"] = total
-                _t["progress"] = (cur / total) if total else 0
+                def cb(cur, total, _t=task):
+                    _t["done"] = cur
+                    _t["total"] = total
+                    _t["progress"] = (cur / total) if total else 0
 
-            path = call(client.download_media(msg, file=target, progress_callback=cb), 3600)
-            t["status"] = "done"
-            t["path"] = path
-            t["size"] = os.path.getsize(path)
-            t["progress"] = 1
-            t["message"] = ""
+                path = await cl.download_media(msg, file=target, progress_callback=cb)
+                task["status"] = "done"
+                task["path"] = path
+                task["size"] = os.path.getsize(path)
+                task["progress"] = 1
+                task["message"] = ""
         except Exception as exc:
-            t["status"] = "error"
-            t["message"] = f"{type(exc).__name}: {exc}"[:200]
-        _save_tasks()
-        _q.task_done()
+            if task is not None:
+                task["status"] = "error"
+                task["message"] = f"{type(exc).__name}: {exc}"[:200]
+        finally:
+            if task is not None:
+                _save_tasks()
+            _q.task_done()
 
 
-threading.Thread(target=_worker, daemon=True).start()
+def _worker():
+    asyncio.run(_worker_main())
+
+
+for _i in range(WORKERS):
+    threading.Thread(target=_worker, daemon=True).start()
 _load_tasks()
 try:
     _evict_streams_to_cap()
@@ -659,6 +766,7 @@ class Handler(BaseHTTPRequestHandler):
                     store[mkey] = [old[k] for k in sorted(old)][-3000:]
                     mir["msgs"] = store
                     _mirror_save(cid, mir)
+                    _maybe_prefetch(client, cid)
                 self._send(rows)
             elif u.path == "/media":
                 cid = int(q["chat"][0])
@@ -704,6 +812,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(sorted(TASKS.values(), key=lambda t: -t.get("created", 0)))
             elif u.path == "/cache/stats":
                 self._send(_cache_stats())
+            elif u.path == "/prefetch":
+                cid = int(q["chat"][0])
+                self._send(_pf_state(cid) or {"state": "none"})
             elif u.path == "/cache/scope":
                 self._send({"ids": _scope_ids(), "defaultTitles": DEFAULT_SCOPE_TITLES})
             elif u.path == "/avatar":
