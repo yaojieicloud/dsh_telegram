@@ -948,6 +948,7 @@ window.__ModuleLoader__.load({
                 v && v.list === viewer.list && v.gi === viewer.gi ? { ...v, error: String(e), loading: false } : v
               );
           });
+        }
         // 邻图预取：翻过去秒出
         [viewer.gi + 1, viewer.gi - 1].forEach((i) => {
           const n = viewer.list[i];
