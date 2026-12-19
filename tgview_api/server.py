@@ -303,6 +303,61 @@ def _pf_job(cid):
         _pf_update(cid, state="error", message=f"{type(exc).__name}: {exc}"[:200])
 
 
+_PFV = {}
+
+
+def _pfv_state(cid):
+    with _PQ_LOCK:
+        st = _PFV.get(cid)
+        return dict(st) if st else None
+
+
+def _pfv_update(cid, **kw):
+    with _PQ_LOCK:
+        st = _PFV.setdefault(
+            cid, {"state": "running", "msgs": 0, "vids": 0, "vidsDone": 0, "started": _time.time()}
+        )
+        st.update(kw)
+        return dict(st)
+
+
+def _pfjob_videos(cid):
+    """整群视频预抓：翻全量消息，视频消息入并行队列落缓存。"""
+    try:
+        cl = get_client()
+        before = None
+        total = 0
+        vids = 0
+        while total < 3000:
+            kw = {"limit": 100}
+            if before:
+                kw["offset_id"] = before
+                kw["max_id"] = before
+            msgs = list(call(cl.get_messages(PeerChannel(cid), **kw), 120) or [])
+            if not msgs:
+                break
+            total += len(msgs)
+            page = []
+            for m in msgs:
+                media = getattr(m, "media", None)
+                mk = type(media).__name__ if media is not None else ""
+                is_vid = mk == "MessageMediaVideo"
+                if not is_vid and mk == "MessageMediaDocument":
+                    is_vid = (getattr(media.document, "mime_type", "") or "").startswith("video/")
+                if is_vid and not _media_existing(cid, m.id):
+                    page.append(m.id)
+            vids += len(page)
+            _pfv_update(cid, msgs=total, vids=vids)
+            for mid in page:
+                _q.put({"kind": "pfvid", "chat": cid, "mid": mid})
+            before = min(m.id for m in msgs)
+            if len(msgs) < 100:
+                break
+        _pfv_update(cid, state="done", doneTs=_time.time())
+    except Exception as exc:
+        _pfv_update(cid, state="error", message=f"{type(exc).__name}: {exc}"[:200])
+
+
 async def _worker_main():
     """独立连接 worker：自有 loop + 自有 telethon client，5 路真并行。"""
     from opentele2.tl import TelegramClient as OpenteleClient
@@ -321,9 +376,16 @@ async def _worker_main():
                 cid, mid = t.get("chat"), t.get("mid")
                 if not _media_existing(cid, mid):
                     msg = await cl.get_messages(PeerChannel(cid), ids=mid)
-                    await cl.download_media(msg, file=p)
+                    await cl.download_media(msg, file=os.path.join(CACHE, f"{cid}_{mid}"))
                 st = _pf_state(cid) or {}
                 _pf_update(cid, imgsDone=(st.get("imgsDone") or 0) + 1)
+            elif kind == "pfvid":
+                cid, mid = t.get("chat"), t.get("mid")
+                if not _media_existing(cid, mid):
+                    msg = await cl.get_messages(PeerChannel(cid), ids=mid)
+                    await cl.download_media(msg, file=os.path.join(CACHE, f"{cid}_{mid}"))
+                st = _pfv_state(cid) or {}
+                _pfv_update(cid, vidsDone=(st.get("vidsDone") or 0) + 1)
             else:
                 task = TASKS.get(t["id"])
                 if not task:
@@ -832,6 +894,10 @@ class Handler(BaseHTTPRequestHandler):
                 cid = int(q["chat"][0])
                 self._send(_pf_state(cid) or {"state": "none"})
             elif u.path == "/prefetch/summary":
+                with _PQ_LOCK:
+                    vstates = [dict(v) for v in _PFV.values()]
+                vtd = sum(v.get("vidsDone", 0) for v in vstates)
+                vt = sum(v.get("vids", 0) for v in vstates)
                 run = done = tm = ti = td = 0
                 with _PQ_LOCK:
                     states = [dict(v) for v in _PREFETCH.values()]
@@ -844,7 +910,11 @@ class Handler(BaseHTTPRequestHandler):
                         tm += st.get("msgs", 0)
                         ti += st.get("imgs", 0)
                         td += st.get("imgsDone", 0)
-                self._send({"chats": len(states), "running": run, "done": done, "msgs": tm, "imgs": ti, "imgsDone": td})
+                self._send({"chats": len(states), "running": run, "done": done, "msgs": tm, "imgs": ti, "imgsDone": td,
+                            "videos": {"done": vtd, "total": vt}})
+            elif u.path == "/prefetch/videos":
+                cid = int(q["chat"][0])
+                self._send(_pfv_state(cid) or {"state": "none"})
             elif u.path == "/cache/scope":
                 self._send({"ids": _scope_ids(), "defaultTitles": DEFAULT_SCOPE_TITLES})
             elif u.path == "/avatar":
@@ -1161,6 +1231,11 @@ class Handler(BaseHTTPRequestHandler):
                     _maybe_prefetch(client, cid, force=bool(body.get("force")))
                 self._send({"ok": True, "state": _pf_state(cid) if cid else None})
             return
+        elif u.path == "/prefetch/videos":
+            cid = int(body.get("chat", 0))
+            if cid:
+                threading.Thread(target=_pfjob_videos, args=(cid,), daemon=True).start()
+            self._send({"ok": True, "state": _pfv_state(cid) if cid else None})
         elif u.path == "/play":
             path = body.get("path")
             chat, mid = body.get("chat"), body.get("id")
