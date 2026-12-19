@@ -58,6 +58,7 @@ window.__ModuleLoader__.load({
       cols: '<rect x="3" y="4" width="18" height="16" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M9 4v16" stroke="currentColor" stroke-width="2"/>',
       chevL: '<path d="M11 7l-5 5 5 5M18 7l-5 5 5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
       chevR: '<path d="M13 7l5 5-5 5M6 7l5 5-5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+      external: '<rect x="4" y="10" width="10" height="10" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M10 4h10v10M20 4l-8 8" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
     };
     const ic = (name, size = 18, color = null) =>
       h("span", {
@@ -282,7 +283,7 @@ window.__ModuleLoader__.load({
       );
 
     /* ---------------- 媒体组件（统一 320 宽） ---------------- */
-    const VideoCard = ({ m, chatId, dl, dlPath, onDownload, onExpand }) => {
+    const VideoCard = ({ m, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc }) => {
       const [playing, setPlaying] = useState(false);
       const st = dl[m.id];
       const stream = dlPath
@@ -324,7 +325,8 @@ window.__ModuleLoader__.load({
         h(
           "div",
           { className: "tgv-corner" },
-          h("button", { title: "弹出全屏播放", onClick: () => onExpand(m) }, ic("expand", 14, "#fff"))
+          h("button", { title: "弹出全屏播放", onClick: () => onExpand(m) }, ic("expand", 14, "#fff")),
+          h("button", { title: "用 VLC 播放", onClick: () => onPlayVlc(m) }, ic("external", 14, "#fff"))
         ),
         h(
           "button",
@@ -442,12 +444,12 @@ window.__ModuleLoader__.load({
       }));
     };
 
-    const MsgBlock = ({ m, prev, chatId, dl, dlPath, onDownload, onExpand, onThread }) => {
+    const MsgBlock = ({ m, prev, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc, onThread }) => {
       const sep = !prev || new Date(prev.date).toDateString() !== new Date(m.date).toDateString();
       const kind = mediaKind(m);
       const inner = [];
       if (m.quote) inner.push(h("div", { className: "tgv-quote", key: "q" }, m.quote));
-      if (kind === "video") inner.push(h(VideoCard, { m, chatId, dl, dlPath, onDownload, onExpand, key: "v" }));
+      if (kind === "video") inner.push(h(VideoCard, { m, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc, key: "v" }));
       else if (kind === "image") inner.push(h(PhotoCard, { m, chatId, onPlay: onExpand, key: "p" }));
       else if (kind === "file") inner.push(h(FileCard, { m, dl, onDownload, key: "f" }));
       if (m.text) inner.push(h("div", { className: "tgv-cap", key: "t" }, m.text));
@@ -477,7 +479,7 @@ window.__ModuleLoader__.load({
     };
 
     /** 下载任务行 */
-    const DlRow = ({ t, title, onPlay, onRetry }) => {
+    const DlRow = ({ t, title, onPlay, onRetry, onPlayVlc }) => {
       const pct = Math.round((t.progress || 0) * 100);
       const pill =
         t.status === "done"
@@ -514,6 +516,9 @@ window.__ModuleLoader__.load({
               "div",
               { className: "tgv-dlacts" },
               t.status === "done" ? h("button", { className: "tgv-dlact", onClick: () => onPlay(t) }, "播放") : null,
+              t.status === "done" && t.path
+                ? h("button", { className: "tgv-dlact", onClick: () => onPlayVlc(t.path) }, "VLC")
+                : null,
               t.status === "error" ? h("button", { className: "tgv-dlact", onClick: () => onRetry(t) }, "重试") : null
             )
           : null
@@ -785,6 +790,19 @@ window.__ModuleLoader__.load({
           .catch((e) => showToast("重试失败：" + e));
       };
 
+      const onPlayVlc = (m) => {
+        if (!chatId) return;
+        postJson("/play", { chat: chatId, id: m.id })
+          .then(() => showToast("已交给 VLC"))
+          .catch((e) => showToast("VLC 播放失败：" + e));
+      };
+
+      const onPlayVlcPath = (path) => {
+        postJson("/play", { path })
+          .then(() => showToast("已交给 VLC"))
+          .catch((e) => showToast("VLC 播放失败：" + e));
+      };
+
       /** 弹出播放/看图（全屏查看器） */
       const onExpand = (m) => {
         if (!chatId) return;
@@ -1008,7 +1026,7 @@ window.__ModuleLoader__.load({
                     loading && !viewMsgs.length ? h("div", { className: "tgv-empty" }, "加载中…") : null,
                     buildItems(viewMsgs).map((it) =>
                       it.single
-                        ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onThread, key: it.single.id })
+                        ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onPlayVlc, onThread, key: it.single.id })
                         : h(Album, { ms: it.ms, chatId: viewChat, onExpand, prevMsg: it.prevMsg })
                     ),
                     !inThread && oldest
@@ -1052,6 +1070,9 @@ window.__ModuleLoader__.load({
                   "div",
                   { className: "bar" },
                   h("span", null, viewer.msg ? "#" + viewer.msg.id : ""),
+                  viewer.msg
+                    ? h("button", { className: "tgv-more", onClick: () => onPlayVlc(viewer.msg) }, "VLC")
+                    : null,
                   h("button", { className: "tgv-more", onClick: () => setViewer(null) }, "关闭")
                 )
               )
@@ -1097,6 +1118,7 @@ window.__ModuleLoader__.load({
                         title: (dialogs.find((d) => d.id === t.chat) || {}).title,
                         onPlay: playLocal,
                         onRetry: retryTask,
+                        onPlayVlc: onPlayVlcPath,
                       })
                     )
               )

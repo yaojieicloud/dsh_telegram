@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import os
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -102,6 +103,38 @@ def _worker():
 
 threading.Thread(target=_worker, daemon=True).start()
 _load_tasks()
+
+
+def _find_vlc():
+    """找 VLC 可执行文件：PATH → 常见安装目录 → 注册表。"""
+    import shutil
+
+    w = shutil.which("vlc")
+    if w:
+        return w
+    for c in (
+        r"C:\Program Files\VideoLAN\VLC\vlc.exe",
+        r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe",
+    ):
+        if os.path.exists(c):
+            return c
+    try:
+        import winreg
+
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for root in (r"SOFTWARE\VideoLAN\VLC", r"SOFTWARE\WOW6432Node\VideoLAN\VLC"):
+                try:
+                    k = winreg.OpenKey(hive, root)
+                    v, _ = winreg.QueryValueEx(k, "")
+                    k.Close()
+                    p = os.path.join(v, "vlc.exe")
+                    if os.path.exists(p):
+                        return p
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return None
 
 _loop = asyncio.new_event_loop()
 
@@ -663,6 +696,30 @@ class Handler(BaseHTTPRequestHandler):
             _save_tasks()
             _q.put(key)
             self._send({"task": t})
+        elif u.path == "/play":
+            path = body.get("path")
+            chat, mid = body.get("chat"), body.get("id")
+            target, kind = None, ""
+            if path and os.path.exists(path):
+                target, kind = path, "file"
+            elif chat and mid:
+                t = TASKS.get(f"{chat}_{mid}")
+                if t and t.get("status") == "done" and os.path.exists(t.get("path") or ""):
+                    target, kind = t["path"], "file"
+                else:
+                    target, kind = f"http://127.0.0.1:{PORT}/stream?chat={chat}&id={mid}", "stream"
+            if not target:
+                self._send({"error": "nothing to play"}, 400)
+                return
+            if body.get("dry"):
+                self._send({"dry": True, "kind": kind, "target": target})
+                return
+            vlc = _find_vlc()
+            if not vlc:
+                self._send({"error": "vlc not found"}, 500)
+                return
+            subprocess.Popen([vlc, target], close_fds=True)
+            self._send({"ok": True, "player": vlc, "kind": kind, "target": target})
         else:
             self._send({"error": "unknown endpoint"}, 404)
 
