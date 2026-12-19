@@ -58,9 +58,12 @@ def _mirror_load(cid):
 
 
 def _mirror_save(cid, obj):
+    # 原子写：临时文件 + replace，并发写不撕坏 JSON
     os.makedirs(MIRROR_DIR, exist_ok=True)
-    with open(_mirror_path(cid), "w", encoding="utf-8") as f:
+    tmp = _mirror_path(cid) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, _mirror_path(cid))
 
 
 def _dir_bytes(d, suffix=None, prefix=None):
@@ -372,20 +375,31 @@ async def _worker_main():
         kind = t.get("kind")
         task = None
         try:
-            if kind == "pfimg":
+            if kind in ("pfimg", "pfvid"):
                 cid, mid = t.get("chat"), t.get("mid")
-                if not _media_existing(cid, mid):
-                    msg = await cl.get_messages(PeerChannel(cid), ids=mid)
-                    await cl.download_media(msg, file=os.path.join(CACHE, f"{cid}_{mid}"))
-                st = _pf_state(cid) or {}
-                _pf_update(cid, imgsDone=(st.get("imgsDone") or 0) + 1)
-            elif kind == "pfvid":
-                cid, mid = t.get("chat"), t.get("mid")
-                if not _media_existing(cid, mid):
-                    msg = await cl.get_messages(PeerChannel(cid), ids=mid)
-                    await cl.download_media(msg, file=os.path.join(CACHE, f"{cid}_{mid}"))
-                st = _pfv_state(cid) or {}
-                _pfv_update(cid, vidsDone=(st.get("vidsDone") or 0) + 1)
+                p = os.path.join(CACHE, f"{cid}_{mid}")
+                ok = True
+                try:
+                    if not _media_existing(cid, mid):
+                        msg = await cl.get_messages(PeerChannel(cid), ids=mid)
+                        # 单文件 20 分钟上限：挂死的下载别拖冻结整个池子
+                        await asyncio.wait_for(
+                            cl.download_media(msg, file=p), 1200
+                        )
+                except Exception:
+                    ok = False
+                    try:
+                        if os.path.exists(p):
+                            os.remove(p)  # 残件别留着冒充缓存
+                    except OSError:
+                        pass
+                if ok:
+                    if kind == "pfvid":
+                        st = _pfv_state(cid) or {}
+                        _pfv_update(cid, vidsDone=(st.get("vidsDone") or 0) + 1)
+                    else:
+                        st = _pf_state(cid) or {}
+                        _pf_update(cid, imgsDone=(st.get("imgsDone") or 0) + 1)
             else:
                 task = TASKS.get(t["id"])
                 if not task:
