@@ -8,3 +8,4 @@
         pythonPath: 'C:\Users\Yaojie\anaconda3\python.exe'
         serverPath: 'C:\Users\Yaojie\Documents\GitHub\dsh_telegram\tgview_api\server.py'
         defaultDownloadDir: 'C:\Users\Yaojie\Downloads'
+        cacheDir: 'D:\dsh-tgview-cache'

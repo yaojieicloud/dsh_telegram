@@ -13,8 +13,9 @@ import { createConnection } from "node:net";
 const DEFAULT_CONFIG = {
   port: 35999,
   pythonPath: "C:\\Users\\Yaojie\\anaconda3\\python.exe",
-  serverPath: "C:\\Users\\Yaojie\\Documents\\GitHub\\dsh_tgview\\src\\tgview_api\\server.py",
+  serverPath: "C:\\Users\\Yaojie\\Documents\\GitHub\\dsh_telegram\\tgview_api\\server.py",
   defaultDownloadDir: "C:\\Users\\Yaojie\\Downloads",
+  cacheDir: "D:\\dsh-tgview-cache",
 };
 
 /** 探测端口是否有人在听 */
@@ -38,7 +39,12 @@ function ensureServer(config) {
     const child = spawn(
       config.pythonPath,
       [config.serverPath],
-      { detached: true, stdio: "ignore", windowsHide: true }
+      {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        env: { ...process.env, TGVIEW_CACHE: config.cacheDir },
+      }
     );
     child.unref();
     return "spawned";

@@ -33,7 +33,10 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 PORT = 35999
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL_SESSION = r"C:\Users\Yaojie\.dsh\skills\tg-download\session.txt"
-CACHE = os.path.abspath(os.path.join(HERE, "..", "cache"))
+# 缓存根目录：env TGVIEW_CACHE 优先（宿主注入，默认落 D 盘不占 C）
+CACHE = os.path.abspath(
+    os.environ.get("TGVIEW_CACHE") or os.path.join(HERE, "..", "cache")
+)
 AVATARS = os.path.join(CACHE, "avatars")
 STREAM_DIR = os.path.join(CACHE, "streams")
 DOWNLOADS_JSON = os.path.join(CACHE, "downloads.json")
@@ -600,6 +603,19 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/stream":
                 cid = int(q["chat"][0])
                 mid = int(q["id"][0])
+                os.makedirs(STREAM_DIR, exist_ok=True)
+                cache_path = os.path.join(STREAM_DIR, f"{cid}_{mid}.mp4")
+                meta_path = cache_path + ".meta"
+                # 缓存命中：直接本地盘服务，全程不碰网络——频道被封/链路断了也照播
+                if os.path.exists(cache_path) and os.path.exists(meta_path):
+                    try:
+                        with open(meta_path, "r", encoding="utf-8-sig") as f:
+                            meta = json.load(f)
+                        if os.path.getsize(cache_path) == int(meta.get("size", -1)):
+                            self._serve_file(cache_path, meta.get("mime") or "video/mp4")
+                            return
+                    except Exception:
+                        pass
                 msg = call(client.get_messages(PeerChannel(cid), ids=mid))
                 media = getattr(msg, "media", None)
                 mk = type(media).__name__ if media is not None else ""
@@ -611,12 +627,6 @@ class Handler(BaseHTTPRequestHandler):
                 elif mk == "MessageMediaDocument":
                     mime = media.document.mime_type or "video/mp4"
                     size = media.document.size
-                # 流缓存命中：第二次起走本地磁盘全速（带 Range，可拖进度条）
-                os.makedirs(STREAM_DIR, exist_ok=True)
-                cache_path = os.path.join(STREAM_DIR, f"{cid}_{mid}.mp4")
-                if size and os.path.exists(cache_path) and os.path.getsize(cache_path) == size:
-                    self._serve_file(cache_path, mime)
-                    return
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
                 if size:
@@ -642,6 +652,8 @@ class Handler(BaseHTTPRequestHandler):
                     call(client.download_media(msg, file=_Pipe(self)), timeout=900)
                     cf.close()
                     os.replace(part_path, cache_path)
+                    with open(meta_path, "w", encoding="utf-8") as f:
+                        json.dump({"size": os.path.getsize(cache_path), "mime": mime}, f)
                 except Exception:
                     try:
                         cf.close()
