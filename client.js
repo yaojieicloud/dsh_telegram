@@ -172,8 +172,8 @@ window.__ModuleLoader__.load({
       .tgv-corner { position: absolute; top: 8px; right: 8px; display: flex; gap: 6px; z-index: 2; }
       .tgv-corner button { background: var(--dsw-alias-bg-overlay, rgba(0,0,0,.55)); border: none; border-radius: 8px; padding: 6px; cursor: pointer; color: #fff; display: inline-flex; }
       .tgv-corner button:hover { background: rgba(0,0,0,.75); }
-      .tgv-dlbtn { position: absolute; right: 8px; bottom: 8px; background: var(--dsw-alias-brand-primary, #2aabee); color: #fff; border: none; border-radius: 8px; padding: 6px 10px; cursor: pointer; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; opacity: 0; transition: opacity .15s; z-index: 2; }
-      .tgv-vcard:hover .tgv-dlbtn, .tgv-media:hover .tgv-dlbtn { opacity: 1; }
+      .tgv-dlbtn { position: absolute; right: 8px; bottom: 8px; background: var(--dsw-alias-brand-primary, #2aabee); color: #fff; border: none; border-radius: 8px; padding: 6px 10px; cursor: pointer; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; z-index: 2; }
+      .tgv-dlbtn:hover { filter: brightness(1.1); }
       .tgv-player video { width: 100%; max-height: 70vh; object-fit: contain; background: #000; border-radius: 8px; display: block; }
       .tgv-photo { border-radius: 8px; overflow: hidden; display: block; cursor: pointer; border: 1px solid var(--dsw-alias-border-l1, #22303c); width: 100%; }
       .tgv-photo img { display: block; width: 100%; height: auto; max-height: 70vh; object-fit: contain; background: var(--dsw-alias-bg-layer-2, #1a242e); }
@@ -377,7 +377,7 @@ window.__ModuleLoader__.load({
     };
 
     /** 相册组合气泡：grouped_id 相同的连续媒体消息拼一张网格（官方版式） */
-    const Album = ({ ms, chatId, onExpand, prevMsg }) => {
+    const Album = ({ ms, chatId, onExpand, onDownload, prevMsg }) => {
       const n = ms.length;
       const sep =
         !prevMsg || new Date(prevMsg.date).toDateString() !== new Date(ms[0].date).toDateString();
@@ -397,7 +397,19 @@ window.__ModuleLoader__.load({
           }),
           mediaKind(m) === "video"
             ? h("div", { className: "play" }, h("span", null, ic("play", 20, "#fff")))
-            : null
+            : null,
+          h(
+            "button",
+            {
+              className: "tgv-dlbtn",
+              title: "下载",
+              onClick: (e) => {
+                e.stopPropagation();
+                onDownload(m);
+              },
+            },
+            ic("download", 14, "#fff")
+          )
         );
       const inner = [
         h(
@@ -1027,7 +1039,7 @@ window.__ModuleLoader__.load({
                     buildItems(viewMsgs).map((it) =>
                       it.single
                         ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onPlayVlc, onThread, key: it.single.id })
-                        : h(Album, { ms: it.ms, chatId: viewChat, onExpand, prevMsg: it.prevMsg })
+                        : h(Album, { ms: it.ms, chatId: viewChat, onExpand, onDownload, prevMsg: it.prevMsg })
                     ),
                     !inThread && oldest
                       ? h("button", { className: "tgv-more", onClick: () => loadMsgs(chatId, oldest, topic === "all" ? null : topic), disabled: loading }, loading ? "加载中…" : "加载更早")
