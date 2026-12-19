@@ -632,6 +632,8 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if nm:
                     name = nm
+            elif mk == "MessageMediaPhoto":
+                name = f"{key}.jpg"
             t = {
                 "id": key,
                 "chat": cid,
