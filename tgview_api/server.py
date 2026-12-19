@@ -460,6 +460,12 @@ async def _worker_main():
                                 last = sz
                             if idle >= 120:
                                 fut.cancel()
+                                # cancel 对卡死的网络等待不生效：断连重连，卡死协程随连接死掉
+                                try:
+                                    await cl.disconnect()
+                                    await cl.connect()
+                                except Exception:
+                                    pass
                                 break
                         # 总上限按文件体量估（300KB/s 假设），地板 10 分钟天花板 40 分钟
                         _cap = int(min(2400, max(600, _msg_size(msg) / 300000))) if _msg_size(msg) else 600
