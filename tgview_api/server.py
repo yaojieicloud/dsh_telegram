@@ -34,6 +34,74 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL_SESSION = r"C:\Users\Yaojie\.dsh\skills\tg-download\session.txt"
 CACHE = os.path.abspath(os.path.join(HERE, "..", "cache"))
 AVATARS = os.path.join(CACHE, "avatars")
+DOWNLOADS_JSON = os.path.join(CACHE, "downloads.json")
+
+# ---- 下载任务队列 ----
+import queue as _queue
+import time as _time
+
+TASKS = {}
+_q = _queue.Queue()
+
+
+def _save_tasks():
+    os.makedirs(CACHE, exist_ok=True)
+    with open(DOWNLOADS_JSON, "w", encoding="utf-8") as f:
+        json.dump(list(TASKS.values()), f, ensure_ascii=False)
+
+
+def _load_tasks():
+    try:
+        with open(DOWNLOADS_JSON, "r", encoding="utf-8") as f:
+            for t in json.load(f):
+                st = t.get("status")
+                if st == "downloading":
+                    t["status"] = "error"
+                    t["message"] = "重启中断"
+                elif st == "queued":
+                    t["status"] = "queued"
+                    _q.put(t["id"])
+                TASKS[t["id"]] = t
+    except Exception:
+        pass
+
+
+def _worker():
+    while True:
+        tid = _q.get()
+        t = TASKS.get(tid)
+        if not t:
+            continue
+        t["status"] = "downloading"
+        t["progress"] = 0
+        _save_tasks()
+        try:
+            client = get_client()
+            msg = call(client.get_messages(PeerChannel(t["chat"]), ids=t["mid"]), 60)
+            out = t.get("out") or CACHE
+            os.makedirs(out, exist_ok=True)
+            target = os.path.join(out, t["name"])
+
+            def cb(cur, total, _t=t):
+                _t["done"] = cur
+                _t["total"] = total
+                _t["progress"] = (cur / total) if total else 0
+
+            path = call(client.download_media(msg, file=target, progress_callback=cb), 3600)
+            t["status"] = "done"
+            t["path"] = path
+            t["size"] = os.path.getsize(path)
+            t["progress"] = 1
+            t["message"] = ""
+        except Exception as exc:
+            t["status"] = "error"
+            t["message"] = f"{type(exc).__name}: {exc}"[:200]
+        _save_tasks()
+        _q.task_done()
+
+
+threading.Thread(target=_worker, daemon=True).start()
+_load_tasks()
 
 _loop = asyncio.new_event_loop()
 
@@ -362,6 +430,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not getattr(t, "hidden", False)
                 ]
                 self._send(rows)
+            elif u.path == "/downloads":
+                self._send(sorted(TASKS.values(), key=lambda t: -t.get("created", 0)))
             elif u.path == "/avatar":
                 pid = int(q["id"][0])
                 os.makedirs(AVATARS, exist_ok=True)
@@ -490,8 +560,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             elif u.path == "/file":
                 p = os.path.realpath(q["path"][0])
-                if not p.startswith(CACHE):
-                    self._send({"error": "path outside cache"}, 403)
+                allowed = p.startswith(CACHE) or any(
+                    os.path.realpath(t.get("path") or "") == p
+                    for t in TASKS.values()
+                    if t.get("status") == "done" and t.get("path")
+                )
+                if not allowed:
+                    self._send({"error": "path outside cache/downloads"}, 403)
                     return
                 mime = "image/jpeg" if p.endswith((".jpg", ".jpeg", ".png")) else \
                     ("video/mp4" if p.endswith(".mp4") else "application/octet-stream")
@@ -533,16 +608,49 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(n) or b"{}")
         client = get_client()
         if u.path == "/download":
-            cid, mid, out = int(body["chat"]), int(body["id"]), body.get("out")
-            msg = call(client.get_messages(PeerChannel(cid), ids=mid))
-            if out:
-                os.makedirs(out, exist_ok=True)
-                target = os.path.join(out, f"{cid}_{mid}.mp4")
-            else:
-                os.makedirs(CACHE, exist_ok=True)
-                target = os.path.join(CACHE, f"{cid}_{mid}")
-            path = call(client.download_media(msg, file=target))
-            self._send({"path": path, "size": os.path.getsize(path)})
+            cid, mid = int(body["chat"]), int(body["id"])
+            out = body.get("out")
+            key = f"{cid}_{mid}"
+            existing = TASKS.get(key)
+            if existing:
+                st = existing.get("status")
+                if st == "done" and os.path.exists(existing.get("path") or ""):
+                    self._send({"task": existing})
+                    return
+                if st in ("queued", "downloading"):
+                    self._send({"task": existing})
+                    return
+            msg = call(client.get_messages(PeerChannel(cid), ids=mid), 60)
+            name = f"{key}.mp4"
+            media = getattr(msg, "media", None)
+            mk = type(media).__name__ if media is not None else ""
+            if mk == "MessageMediaDocument":
+                nm = next(
+                    (a.file.name for a in (media.document.attributes or [])
+                     if hasattr(a, "file")),
+                    None,
+                )
+                if nm:
+                    name = nm
+            t = {
+                "id": key,
+                "chat": cid,
+                "mid": mid,
+                "name": name,
+                "out": out or "",
+                "status": "queued",
+                "progress": 0,
+                "done": 0,
+                "total": 0,
+                "path": "",
+                "size": 0,
+                "message": "",
+                "created": _time.time(),
+            }
+            TASKS[key] = t
+            _save_tasks()
+            _q.put(key)
+            self._send({"task": t})
         else:
             self._send({"error": "unknown endpoint"}, 404)
 

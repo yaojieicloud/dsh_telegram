@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
     const LS_KEY = "dsh-tgview-state";
 
     /* 模块级 store：面板卸载重挂不丢；localStorage 存跨刷新的部分 */
-    const MEM = { folder: "all", chatId: null, scroll: {}, msgs: {}, topicMode: "h", listCollapsed: false };
+    const MEM = { folder: "all", chatId: null, scroll: {}, msgs: {}, topicMode: "h", listCollapsed: false, dlDir: "", recentDirs: [] };
     try {
       const saved = JSON.parse(localStorage.getItem(LS_KEY) || "{}");
       if (saved.folder) MEM.folder = saved.folder;
@@ -30,6 +30,8 @@ window.__ModuleLoader__.load({
       if (saved.scroll) MEM.scroll = saved.scroll;
       if (saved.topicMode) MEM.topicMode = saved.topicMode;
       if (saved.listCollapsed != null) MEM.listCollapsed = saved.listCollapsed;
+      if (saved.dlDir) MEM.dlDir = saved.dlDir;
+      if (Array.isArray(saved.recentDirs)) MEM.recentDirs = saved.recentDirs;
     } catch (e) {}
     const persist = () => {
       try {
@@ -79,6 +81,19 @@ window.__ModuleLoader__.load({
       .tgv-edge-expand { position: absolute; left: 0; top: 0; bottom: 0; right: auto; }
       .tgv-fab { position: absolute; left: 10px; bottom: 44px; z-index: 6; width: 32px; height: 32px; border-radius: 50%; background: var(--dsw-alias-bg-layer-2, #202b36); border: 1px solid var(--dsw-alias-border-l1, #2c3547); color: var(--dsw-alias-label-primary, #f5f5f5); display: flex; align-items: center; justify-content: center; cursor: pointer; }
       .tgv-fab:hover { background: var(--dsw-alias-bg-layer-1, #141d27); }
+      .tgv-root { position: relative; }
+      .tgv-dlpanel { position: absolute; inset: 0; z-index: 40; background: var(--dsw-alias-bg-base, #0e1621); display: flex; flex-direction: column; }
+      .tgv-dlhead { display: flex; gap: 8px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1, #1b2735); flex-wrap: wrap; }
+      .tgv-dltitle { font-size: 15px; font-weight: 600; color: var(--dsw-alias-label-primary, #f5f5f5); margin-right: 4px; }
+      .tgv-dldir { flex: 1; min-width: 220px; background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #22303c); border-radius: 8px; color: var(--dsw-alias-label-primary, #f5f5f5); padding: 6px 10px; font-size: 13px; outline: none; }
+      .tgv-dllist { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+      .tgv-dlrow { background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #1b2735); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+      .tgv-dlname { font-size: 13px; color: var(--dsw-alias-label-primary, #f5f5f5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .tgv-dlmeta { font-size: 12px; color: var(--dsw-alias-label-secondary, #708499); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .tgv-dlbar { height: 6px; border-radius: 3px; background: var(--dsw-alias-bg-layer-2, #202b36); overflow: hidden; }
+      .tgv-dlfill { height: 100%; background: var(--dsw-alias-brand-primary, #2aabee); transition: width .3s; }
+      .tgv-dlacts { display: flex; gap: 8px; }
+      .tgv-dlbadge { position: absolute; top: 2px; right: 2px; min-width: 14px; height: 14px; border-radius: 7px; background: #f05353; color: #fff; font-size: 10px; line-height: 14px; text-align: center; padding: 0 3px; }
       .tgv-rail { border-right: 1px solid var(--dsw-alias-border-l1, #101921); display: flex; flex-direction: column; align-items: center; padding: 8px 0; gap: 4px; overflow-y: auto; }
       .tgv-rail-item { width: 56px; padding: 8px 0 6px; border-radius: 8px; text-align: center; cursor: pointer; position: relative; flex: none; }
       .tgv-rail-item:hover { background: var(--dsw-alias-bg-layer-2, #202b36); }
@@ -251,10 +266,12 @@ window.__ModuleLoader__.load({
       );
 
     /* ---------------- 媒体组件（统一 320 宽） ---------------- */
-    const VideoCard = ({ m, chatId, dl, onDownload, onExpand }) => {
+    const VideoCard = ({ m, chatId, dl, dlPath, onDownload, onExpand }) => {
       const [playing, setPlaying] = useState(false);
       const st = dl[m.id];
-      const stream = API + "/stream?chat=" + chatId + "&id=" + m.id;
+      const stream = dlPath
+        ? API + "/file?path=" + encodeURIComponent(dlPath)
+        : API + "/stream?chat=" + chatId + "&id=" + m.id;
       if (playing) {
         return h(
           "div",
@@ -409,12 +426,12 @@ window.__ModuleLoader__.load({
       }));
     };
 
-    const MsgBlock = ({ m, prev, chatId, dl, onDownload, onExpand, onThread }) => {
+    const MsgBlock = ({ m, prev, chatId, dl, dlPath, onDownload, onExpand, onThread }) => {
       const sep = !prev || new Date(prev.date).toDateString() !== new Date(m.date).toDateString();
       const kind = mediaKind(m);
       const inner = [];
       if (m.quote) inner.push(h("div", { className: "tgv-quote", key: "q" }, m.quote));
-      if (kind === "video") inner.push(h(VideoCard, { m, chatId, dl, onDownload, onExpand, key: "v" }));
+      if (kind === "video") inner.push(h(VideoCard, { m, chatId, dl, dlPath, onDownload, onExpand, key: "v" }));
       else if (kind === "image") inner.push(h(PhotoCard, { m, chatId, onPlay: onExpand, key: "p" }));
       else if (kind === "file") inner.push(h(FileCard, { m, dl, onDownload, key: "f" }));
       if (m.text) inner.push(h("div", { className: "tgv-cap", key: "t" }, m.text));
@@ -443,6 +460,35 @@ window.__ModuleLoader__.load({
       );
     };
 
+    /** 下载任务行 */
+    const DlRow = ({ t, onPlay }) => {
+      const pct = Math.round((t.progress || 0) * 100);
+      const statusText =
+        t.status === "done"
+          ? "完成 · " + fmtSize(t.size)
+          : t.status === "error"
+            ? "失败"
+            : t.status === "downloading"
+              ? "下载中 " + pct + "%"
+              : "排队中";
+      return h(
+        "div",
+        { className: "tgv-dlrow" },
+        h("div", { className: "tgv-dlname", title: t.name }, t.name),
+        h(
+          "div",
+          { className: "tgv-dlmeta", title: t.path || t.message },
+          statusText + (t.message ? " · " + t.message : "") + (t.status === "done" && t.path ? " · " + t.path : "")
+        ),
+        t.status === "downloading" || t.status === "queued"
+          ? h("div", { className: "tgv-dlbar" }, h("div", { className: "tgv-dlfill", style: { width: pct + "%" } }))
+          : null,
+        t.status === "done"
+          ? h("div", { className: "tgv-dlacts" }, h("button", { className: "tgv-more", onClick: () => onPlay(t) }, "播放"))
+          : null
+      );
+    };
+
     /* ---------------- 主页面 ---------------- */
     const Page = () => {
       const [folders, setFolders] = useState([]);
@@ -468,7 +514,43 @@ window.__ModuleLoader__.load({
         MEM.listCollapsed = v;
         persist();
       };
-      const [dl, setDl] = useState({});
+      const [downloads, setDownloads] = useState([]);
+      const [showDl, setShowDl] = useState(false);
+      const [dlDir, setDlDirState] = useState(MEM.dlDir || DEFAULT_DL);
+      const [recentDirs, setRecentDirs] = useState(MEM.recentDirs || []);
+      const setDlDir = (v) => {
+        setDlDirState(v);
+        MEM.dlDir = v;
+        persist();
+      };
+      const refreshDownloads = useCallback(() => {
+        getJson("/downloads").then(setDownloads).catch(() => {});
+      }, []);
+      useEffect(() => {
+        refreshDownloads();
+        const t = setInterval(refreshDownloads, 4000);
+        return () => clearInterval(t);
+      }, [refreshDownloads]);
+      const localBy = useMemo(() => {
+        const m = {};
+        downloads.forEach((t) => {
+          if (t.status === "done" && t.path) m[t.chat + ":" + t.mid] = t.path;
+        });
+        return m;
+      }, [downloads]);
+      const dl = useMemo(() => {
+        const o = {};
+        downloads
+          .filter((t) => t.chat === chatId)
+          .forEach((t) => {
+            o[t.mid] = t.status === "done" ? "done" : t.status === "error" ? undefined : "busy";
+          });
+        return o;
+      }, [downloads, chatId]);
+      const dlActive = useMemo(
+        () => downloads.filter((t) => t.status === "queued" || t.status === "downloading").length,
+        [downloads]
+      );
       const [toast, setToast] = useState(null);
       const toastTimer = useRef(null);
       const msgsRef = useRef(null);
@@ -478,7 +560,7 @@ window.__ModuleLoader__.load({
         try {
           localStorage.setItem(
             LS_KEY,
-            JSON.stringify({ folder, chatId, scroll: MEM.scroll, topicMode: MEM.topicMode, listCollapsed: MEM.listCollapsed })
+              JSON.stringify({ folder, chatId, scroll: MEM.scroll, topicMode: MEM.topicMode, listCollapsed: MEM.listCollapsed, dlDir: MEM.dlDir, recentDirs: MEM.recentDirs })
           );
         } catch (e) {}
       }, [folder, chatId]);
@@ -637,22 +719,44 @@ window.__ModuleLoader__.load({
 
       const onDownload = (m) => {
         if (!chatId) return;
-        setDl((o) => ({ ...o, [m.id]: "busy" }));
-        postJson("/download", { chat: chatId, id: m.id, out: DEFAULT_DL })
+        postJson("/download", { chat: chatId, id: m.id, out: dlDir })
           .then((r) => {
-            setDl((o) => ({ ...o, [m.id]: "done" }));
-            showToast(`已下载 ${fmtSize(r.size)} → ${r.path}`);
+            refreshDownloads();
+            const t = r && r.task;
+            showToast(t && t.status === "done" ? "本地已有：" + t.path : "已加入下载队列");
           })
-          .catch((e) => {
-            setDl((o) => ({ ...o, [m.id]: undefined }));
-            showToast("下载失败：" + e);
-          });
+          .catch((e) => showToast("下载失败：" + e));
+      };
+
+      const saveDir = () => {
+        const v = dlDir.trim();
+        if (!v) return;
+        setDlDir(v);
+        const next = [v, ...recentDirs.filter((d) => d !== v)].slice(0, 6);
+        setRecentDirs(next);
+        MEM.recentDirs = next;
+        persist();
+        showToast("目录已保存");
+      };
+
+      const playLocal = (t) => {
+        const kind = /\.(mp4|mkv|webm|mov|m4v)$/i.test(t.name)
+          ? "video"
+          : /\.(jpg|jpeg|png|webp|gif)$/i.test(t.name)
+            ? "image"
+            : "video";
+        setViewer({ url: API + "/file?path=" + encodeURIComponent(t.path), kind, msg: null });
       };
 
       /** 弹出播放/看图（全屏查看器） */
       const onExpand = (m) => {
         if (!chatId) return;
         const kind = mediaKind(m);
+        const local = localBy[chatId + ":" + m.id];
+        if (local && kind !== "image") {
+          setViewer({ url: API + "/file?path=" + encodeURIComponent(local), kind, msg: m });
+          return;
+        }
         if (kind === "image") {
           setViewer({ loading: true, msg: m });
           getJson(`/media?chat=${chatId}&id=${m.id}`)
@@ -770,6 +874,12 @@ window.__ModuleLoader__.load({
                   h("div", { className: "tgv-grow" }),
                   h(
                     "button",
+                    { className: "tgv-iconbtn", title: "下载管理", onClick: () => setShowDl(true), style: { position: "relative" } },
+                    ic("download", 18),
+                    dlActive > 0 ? h("span", { className: "tgv-dlbadge" }, dlActive > 99 ? "99+" : dlActive) : null
+                  ),
+                  h(
+                    "button",
                     {
                       className: "tgv-iconbtn",
                       title: listCollapsed ? "展开频道列表" : "收起频道列表",
@@ -795,6 +905,12 @@ window.__ModuleLoader__.load({
                   { className: "tgv-vhead" },
                   h("div", { className: "sub" }, "选择一个会话"),
                   h("div", { className: "tgv-grow" }),
+                  h(
+                    "button",
+                    { className: "tgv-iconbtn", title: "下载管理", onClick: () => setShowDl(true), style: { position: "relative" } },
+                    ic("download", 18),
+                    dlActive > 0 ? h("span", { className: "tgv-dlbadge" }, dlActive > 99 ? "99+" : dlActive) : null
+                  ),
                   h(
                     "button",
                     {
@@ -855,7 +971,7 @@ window.__ModuleLoader__.load({
                     loading && !viewMsgs.length ? h("div", { className: "tgv-empty" }, "加载中…") : null,
                     buildItems(viewMsgs).map((it) =>
                       it.single
-                        ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, onDownload, onExpand, onThread, key: it.single.id })
+                        ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onThread, key: it.single.id })
                         : h(Album, { ms: it.ms, chatId: viewChat, onExpand, prevMsg: it.prevMsg })
                     ),
                     !inThread && oldest
@@ -901,6 +1017,35 @@ window.__ModuleLoader__.load({
                   h("span", null, viewer.msg ? "#" + viewer.msg.id : ""),
                   h("button", { className: "tgv-more", onClick: () => setViewer(null) }, "关闭")
                 )
+              )
+            )
+          : null,
+        showDl
+          ? h(
+              "div",
+              { className: "tgv-dlpanel" },
+              h(
+                "div",
+                { className: "tgv-dlhead" },
+                h("span", { className: "tgv-dltitle" }, "下载"),
+                h("input", { className: "tgv-dldir", value: dlDir, placeholder: "下载目录", onChange: (e) => setDlDir(e.target.value) }),
+                h("button", { className: "tgv-more", onClick: saveDir }, "保存"),
+                recentDirs.map((d) =>
+                  h(
+                    "button",
+                    { key: d, className: "tgv-fchip", onClick: () => setDlDir(d), title: d },
+                    d.split("\\").filter(Boolean).pop() || d
+                  )
+                ),
+                h("div", { className: "tgv-grow" }),
+                h("button", { className: "tgv-more", onClick: () => setShowDl(false) }, "关闭")
+              ),
+              h(
+                "div",
+                { className: "tgv-dllist" },
+                downloads.length === 0
+                  ? h("div", { className: "tgv-empty" }, "暂无下载任务")
+                  : downloads.map((t) => h(DlRow, { t, key: t.id, onPlay: playLocal }))
               )
             )
           : null,
