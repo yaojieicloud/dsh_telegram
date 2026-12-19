@@ -1,0 +1,10 @@
+# DSH Telegram 视图 — bundle 补丁
+# 行 config 即插件配置（升级保留；默认值在 index.js 的 DEFAULT_CONFIG）
+- insert:
+    - id: dsh-tgview
+      name: '@local/dsh-tgview'
+      config:
+        port: 35999
+        pythonPath: 'C:\Users\Yaojie\anaconda3\python.exe'
+        serverPath: 'C:\Users\Yaojie\Documents\GitHub\dsh_telegram\tgview_api\server.py'
+        defaultDownloadDir: 'C:\Users\Yaojie\Downloads'

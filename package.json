@@ -1,0 +1,29 @@
+{
+  "name": "@local/dsh-tgview",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH 内的 Telegram 只读复刻面板：侧栏入口 + 三栏视图（分组/会话列表/消息流/频道信息/媒体查看器），数据走 tgview_api（MTProto 登录态复用），媒体可下载。",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "docs"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
+  },
+  "icon": "./icon.svg"
+}

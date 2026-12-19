@@ -1,0 +1,554 @@
+"""tgview_api — DSH Telegram 复刻插件的 host 侧只读桥接服务。
+
+复用 tg-download 的登录态（session.txt）与系统代理探测，暴露 JSON 接口给 client.js：
+  GET /filters                 分组列表
+  GET /dialogs?folder=&limit=  会话列表（含未读/置顶）
+  GET /channel?id=             频道信息
+  GET /messages?id=&limit=&max_id=   消息流（分页用 max_id）
+  GET /media?chat=&id=         拉媒体文件到缓存，返回 {path,size}
+  GET /file?path=              读缓存文件字节（供 <img>/<video>）
+  POST /download {chat,id,out} 下载到指定目录
+
+纯读 + 下载，不含发送/回复/编辑/转发。绑定 127.0.0.1。
+"""
+import asyncio
+import hashlib
+import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+from telethon.sessions import StringSession
+from telethon.tl.types import PeerChannel
+from telethon.tl.functions.messages import (
+    GetDialogFiltersRequest,
+    GetRepliesRequest,
+    GetDiscussionMessageRequest,
+    GetForumTopicsRequest,
+)
+from telethon.tl.functions.channels import GetFullChannelRequest
+
+PORT = 35999
+HERE = os.path.dirname(os.path.abspath(__file__))
+SKILL_SESSION = r"C:\Users\Yaojie\.dsh\skills\tg-download\session.txt"
+CACHE = os.path.abspath(os.path.join(HERE, "..", "cache"))
+AVATARS = os.path.join(CACHE, "avatars")
+
+_loop = asyncio.new_event_loop()
+
+
+def _run_loop():
+    asyncio.set_event_loop(_loop)
+    _loop.run_forever()
+
+
+threading.Thread(target=_run_loop, daemon=True).start()
+
+_client = None
+
+
+def detect_proxy():
+    try:
+        import winreg
+
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        )
+        enable, _ = winreg.QueryValueEx(key, "ProxyEnable")
+        server, _ = winreg.QueryValueEx(key, "ProxyServer")
+        if enable and server:
+            part = str(server).split(";")[0]
+            if "=" in part:
+                part = part.split("=")[-1]
+            host, _, port = part.rpartition(":")
+            if host and port.isdigit():
+                return ("socks5", host, int(port), True)
+    except Exception:
+        pass
+    return None
+
+
+def get_client():
+    global _client
+    if _client is not None:
+        return _client
+    with open(SKILL_SESSION, "r", encoding="utf-8") as f:
+        s = f.read().strip()
+    from opentele2.tl import TelegramClient as OpenteleClient
+    from opentele2.api import API
+
+    _client = OpenteleClient(
+        StringSession(s), api=API.TelegramDesktop, proxy=detect_proxy()
+    )
+    asyncio.run_coroutine_threadsafe(_client.connect(), _loop).result(60)
+    return _client
+
+
+def call(coro, timeout=90):
+    return asyncio.run_coroutine_threadsafe(coro, _loop).result(timeout)
+
+
+def avatar_color(seed):
+    h = int(hashlib.md5(str(seed).encode()).hexdigest()[:6], 16) % 360
+    return f"hsl({h}, 55%, 45%)"
+
+
+def txt(v):
+    """TextWithEntities / None / str 统一转纯字符串。"""
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    inner = getattr(v, "text", None)
+    return inner if isinstance(inner, str) else str(v)
+
+
+def thumb_path(client, cid, mid):
+    """取消息缩略图（缓存优先）；无缩略图返回 None。"""
+    os.makedirs(CACHE, exist_ok=True)
+    target = os.path.join(CACHE, f"th_{cid}_{mid}.jpg")
+    if os.path.exists(target) and os.path.getsize(target) > 0:
+        return target
+    msg = call(client.get_messages(PeerChannel(cid), ids=mid))
+    media = getattr(msg, "media", None)
+    if media is None:
+        return None
+    idx = None
+    if hasattr(media, "photo"):
+        idx = len(media.photo.sizes) - 1
+    elif hasattr(media, "document"):
+        thumbs = getattr(media.document, "thumbs", None) or []
+        idx = len(thumbs) - 1 if thumbs else None
+    if idx is None or idx < 0:
+        return None
+    try:
+        return call(client.download_media(msg, file=target, thumb=idx))
+    except Exception:
+        return None
+
+
+def photo_size(photo):
+    """PhotoSize 系列字段不一（PhotoSize/PhotoSizeProgressive/Empty），取最大字节数。"""
+    best = 0
+    for s in (getattr(photo, "sizes", None) or []):
+        v = getattr(s, "size", None)
+        if v is None:
+            inner = getattr(s, "sizes", None)
+            if inner:
+                v = max(inner)
+        best = max(best, v or 0)
+    return best
+
+
+def peer_ids(lst):
+    """DialogFilter.include_peers / exclude_peers → 频道 id 列表（兼容多种元素形状）。"""
+    out = []
+    for p in (lst or []):
+        if isinstance(p, int):
+            out.append(p)
+            continue
+        v = getattr(p, "channel_id", None)
+        if v is None:
+            v = getattr(p, "peer_id", None)
+        if v is None:
+            inner = getattr(p, "peer", None)
+            if inner is not None:
+                v = getattr(inner, "channel_id", None) or getattr(inner, "peer_id", None)
+        if v is not None:
+            out.append(v)
+    return out
+
+
+def dialog_row(d):
+    e = d.entity
+    kind = type(e).__name__
+    row = {
+        "id": e.id,
+        "title": txt(getattr(e, "title", None)) or (txt(getattr(e, "first_name", "")) if kind == "User" else "?"),
+        "kind": kind,
+        "unread": d.unread_count or 0,
+        "pinned": bool(getattr(d, "pinned", False)),
+        "color": avatar_color(e.id),
+        "link": f"t.me/c/{e.id}" if kind == "Channel" else None,
+    }
+    # 官方会话行：第二行是最后消息预览，右上角是时间
+    m = getattr(d, "message", None)
+    if m is not None:
+        row["preview"] = (txt(m.text)[:80] or ("[媒体]" if getattr(m, "media", None) else ""))
+        row["time"] = m.date.isoformat() if m.date else None
+    else:
+        row["preview"] = ""
+        row["time"] = None
+    return row
+
+
+def msg_row(m, quote_orig=None):
+    row = {
+        "id": m.id,
+        "date": m.date.isoformat() if m.date else None,
+        "text": txt(m.text)[:500],
+        "views": getattr(m, "views", None),
+        "media": None,
+        "quote": None,
+        "gid": getattr(m, "grouped_id", None),
+    }
+    # MessageReplies.replies 才是评论计数（int），comments 是 bool 标志位
+    replies = getattr(m, "replies", None)
+    if replies is not None:
+        n = getattr(replies, "replies", None)
+        if n:
+            row["comments"] = n
+    if m.media is not None:
+        kind = type(m.media).__name__
+        meta = {"kind": kind}
+        if kind == "MessageMediaVideo":
+            v = m.media.video
+            meta.update({"mime": "video/mp4", "size": v.size, "duration": v.duration,
+                         "w": v.width, "h": v.height})
+        elif kind == "MessageMediaDocument":
+            doc = m.media.document
+            meta.update({"mime": doc.mime_type, "size": doc.size,
+                         "name": getattr(doc, "attributes", None) and
+                         next((a.file.name for a in doc.attributes
+                               if hasattr(a, "file")), None)})
+        elif kind == "MessageMediaPhoto":
+            meta.update({"mime": "image/jpeg", "size": photo_size(m.media.photo)})
+        row["media"] = meta
+    if quote_orig is not None:
+        row["quote"] = (txt(quote_orig.text) or "[媒体]")[:160]
+    return row
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _raw(self, data, mime):
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        client = get_client()
+        try:
+            if u.path == "/filters":
+                f = call(client(GetDialogFiltersRequest()))
+                rows = []
+                for x in (f.filters or []):
+                    # 内置项（DialogFilterDefault/SavedMessages）没有 id，跳过
+                    if getattr(x, "id", None) is not None:
+                        rows.append({
+                            "id": x.id,
+                            "title": txt(x.title),
+                            "include": peer_ids(getattr(x, "include_peers", None)),
+                            "exclude": peer_ids(getattr(x, "exclude_peers", None)),
+                        })
+                self._send(rows)
+            elif u.path == "/dialogs":
+                limit = int(q.get("limit", ["60"])[0])
+                folder = q.get("folder", [None])[0]
+                rows = [dialog_row(d) for d in call(client.get_dialogs(limit=limit))]
+                if folder:
+                    f = call(client(GetDialogFiltersRequest()))
+                    flt = next((x for x in (f.filters or [])
+                                if getattr(x, "id", None) is not None and str(x.id) == folder), None)
+                    if flt is not None:
+                        inc = set(peer_ids(getattr(flt, "include_peers", None)))
+                        exc = set(peer_ids(getattr(flt, "exclude_peers", None)))
+                        rows = [r for r in rows if r["id"] in inc and r["id"] not in exc]
+                self._send(rows)
+            elif u.path == "/channel":
+                cid = int(q["id"][0])
+                ent = call(client.get_entity(PeerChannel(cid)))
+                full = call(client(GetFullChannelRequest(ent)))
+                fc = full.full_chat
+                self._send({"id": cid, "title": txt(ent.title),
+                            "participants": getattr(fc, "participants_count", None),
+                            "about": txt(getattr(fc, "about", ""))})
+            elif u.path == "/messages":
+                cid = int(q["id"][0])
+                limit = int(q.get("limit", ["30"])[0])
+                # 翻页取更早：telethon 的 _init 里 offset_id = max(offset_id, max_id)
+                # 要求两者同为 int 或同为 None，故两个都传同一个值
+                before = q.get("before_id", [None])[0]
+                kw = {}
+                if before:
+                    v = int(before)
+                    kw = {"offset_id": v, "max_id": v}
+
+                topic = q.get("topic", [None])[0]
+
+                async def _fetch():
+                    if topic:
+                        # 论坛话题消息：GetReplies 的 msg_id = 话题 id
+                        tv = int(topic)
+                        kw2 = {
+                            "offset_id": 0,
+                            "offset_date": None,
+                            "add_offset": 0,
+                            "max_id": 0,
+                            "min_id": 0,
+                            "hash": 0,
+                            "limit": limit,
+                        }
+                        if before:
+                            bv = int(before)
+                            kw2["offset_id"] = bv
+                            kw2["max_id"] = bv
+                        res = await client(
+                            GetRepliesRequest(peer=PeerChannel(cid), msg_id=tv, **kw2)
+                        )
+                        msgs = list(res.messages or [])
+                    else:
+                        msgs = list(await client.get_messages(PeerChannel(cid), limit=limit, **kw))
+                    # telethon 回的是新→旧；会话流要旧→新
+                    msgs.reverse()
+
+                    async def _quote(m):
+                        rid = getattr(getattr(m, "reply_to", None), "reply_to_msg_id", None)
+                        if not rid:
+                            return None
+                        try:
+                            return await client.get_messages(m.peer_id, ids=rid)
+                        except Exception:
+                            return None
+
+                    quotes = await asyncio.gather(*(_quote(m) for m in msgs))
+                    return msgs, quotes
+
+                msgs, quotes = call(_fetch(), 120)
+                self._send([msg_row(m, orig) for m, orig in zip(msgs, quotes)])
+            elif u.path == "/media":
+                cid = int(q["chat"][0])
+                mid = int(q["id"][0])
+                msg = call(client.get_messages(PeerChannel(cid), ids=mid))
+                os.makedirs(CACHE, exist_ok=True)
+                path = call(client.download_media(msg, file=os.path.join(CACHE, f"{cid}_{mid}")))
+                size = os.path.getsize(path)
+                self._send({"path": path, "size": size})
+            elif u.path == "/topics":
+                cid = int(q["id"][0])
+                ft = call(
+                    client(
+                        GetForumTopicsRequest(
+                            peer=PeerChannel(cid), offset_date=None, offset_id=0, offset_topic=0, limit=100
+                        )
+                    ),
+                    60,
+                )
+                rows = [
+                    {
+                        "id": t.id,
+                        "title": txt(getattr(t, "title", None)) or f"话题 {t.id}",
+                        "top_message": getattr(t, "top_message", None),
+                    }
+                    for t in (ft.topics or [])
+                    if not getattr(t, "hidden", False)
+                ]
+                self._send(rows)
+            elif u.path == "/avatar":
+                pid = int(q["id"][0])
+                os.makedirs(AVATARS, exist_ok=True)
+                target = os.path.join(AVATARS, f"{pid}.jpg")
+                if not (os.path.exists(target) and os.path.getsize(target) > 0):
+                    try:
+                        ent = call(client.get_entity(PeerChannel(pid)), 30)
+                        photos = call(client.get_profile_photos(ent, limit=1), 30)
+                        if photos:
+                            call(client.download_media(photos[0], file=target), 60)
+                    except Exception:
+                        pass
+                if os.path.exists(target) and os.path.getsize(target) > 0:
+                    with open(target, "rb") as f:
+                        self._raw(f.read(), "image/jpeg")
+                else:
+                    self._send({"error": "no avatar"}, 404)
+            elif u.path == "/thread":
+                cid = int(q["id"][0])
+                mid = int(q["mid"][0])
+
+                async def _t():
+                    ent = await client.get_entity(PeerChannel(cid))
+                    post = await client.get_messages(PeerChannel(cid), ids=mid)
+                    rr = getattr(post, "replies", None) if post is not None else None
+                    if rr is None or not getattr(rr, "replies", None):
+                        return None
+                    linked = getattr(rr, "channel_id", None)
+                    if not linked:
+                        full = await client(GetFullChannelRequest(channel=ent))
+                        linked = getattr(full.full_chat, "linked_chat_id", None)
+                    if not linked:
+                        return None
+                    # 线程根 id：replies.max_id 是最新评论 id，取它的 reply_to 即根
+                    root = None
+                    last = getattr(rr, "max_id", None)
+                    lent = None
+                    try:
+                        lent = await client.get_entity(PeerChannel(linked))
+                    except Exception:
+                        lent = None
+                    peer = lent if lent is not None else PeerChannel(linked)
+                    if last:
+                        try:
+                            cm = await client.get_messages(peer, ids=last)
+                            if cm is not None:
+                                rt = getattr(cm, "reply_to", None)
+                                root = getattr(rt, "reply_to_msg_id", None)
+                        except Exception:
+                            root = None
+                    if root is None:
+                        dm = await client(GetDiscussionMessageRequest(
+                            peer=PeerChannel(cid), msg_id=mid))
+                        root = getattr(getattr(dm, "msg", None), "id", None)
+                    if root is None:
+                        return None
+                    res = await client(
+                        GetRepliesRequest(
+                            peer=peer,
+                            msg_id=root,
+                            offset_id=0,
+                            offset_date=None,
+                            add_offset=0,
+                            max_id=0,
+                            min_id=0,
+                            hash=0,
+                            limit=100,
+                        )
+                    )
+                    return linked, list(res.messages or [])
+
+                got = call(_t(), 120)
+                if not got:
+                    self._send({"error": "no discussion"}, 404)
+                    return
+                linked, tmsgs = got
+                tmsgs.sort(key=lambda x: x.id)
+                self._send({"chat": linked, "rows": [msg_row(m) for m in tmsgs]})
+            elif u.path in ("/thumb", "/thumbimg"):
+                cid = int(q["chat"][0])
+                mid = int(q["id"][0])
+                path = thumb_path(client, cid, mid)
+                if not path:
+                    self._send({"error": "no thumbnail"}, 404)
+                    return
+                if u.path == "/thumb":
+                    self._send({"path": path, "size": os.path.getsize(path)})
+                else:
+                    with open(path, "rb") as f:
+                        self._raw(f.read(), "image/jpeg")
+            elif u.path == "/stream":
+                cid = int(q["chat"][0])
+                mid = int(q["id"][0])
+                msg = call(client.get_messages(PeerChannel(cid), ids=mid))
+                media = getattr(msg, "media", None)
+                mk = type(media).__name__ if media is not None else ""
+                mime = "video/mp4"
+                size = None
+                # 注意 MessageMediaDocument 上 .video 是 bool 标志位，必须按类型名判
+                if mk == "MessageMediaVideo":
+                    size = media.video.size
+                elif mk == "MessageMediaDocument":
+                    mime = media.document.mime_type or "video/mp4"
+                    size = media.document.size
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                if size:
+                    self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+
+                class _Pipe:
+                    """telethon 逐块回调写进 HTTP 响应 = 渐进式流式播放。"""
+
+                    def __init__(self, handler):
+                        self.h = handler
+
+                    def write(self, data):
+                        self.h.wfile.write(data)
+                        self.h.wfile.flush()
+
+                try:
+                    call(client.download_media(msg, file=_Pipe(self)), timeout=900)
+                except Exception:
+                    pass
+                return
+            elif u.path == "/file":
+                p = os.path.realpath(q["path"][0])
+                if not p.startswith(CACHE):
+                    self._send({"error": "path outside cache"}, 403)
+                    return
+                mime = "image/jpeg" if p.endswith((".jpg", ".jpeg", ".png")) else \
+                    ("video/mp4" if p.endswith(".mp4") else "application/octet-stream")
+                import shutil
+
+                with open(p, "rb") as f:
+                    f.seek(0, 2)
+                    total = f.tell()
+                    f.seek(0)
+                    rng = self.headers.get("Range")
+                    if rng and rng.startswith("bytes="):
+                        start = int(rng[6:].split("-")[0] or 0)
+                        end = int(rng[6:].split("-")[1]) if "-" in rng[6:] and rng[6:].split("-")[1] else total - 1
+                        end = min(end, total - 1)
+                        self.send_response(206)
+                        self.send_header("Content-Type", mime)
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                        self.send_header("Content-Length", str(end - start + 1))
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.end_headers()
+                        f.seek(start)
+                        shutil.copyfileobj(f, self.wfile, 64 * 1024)
+                    else:
+                        self.send_response(200)
+                        self.send_header("Content-Type", mime)
+                        self.send_header("Content-Length", str(total))
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.end_headers()
+                        shutil.copyfileobj(f, self.wfile, 64 * 1024)
+                return
+            else:
+                self._send({"error": "unknown endpoint"}, 404)
+        except Exception as exc:
+            self._send({"error": f"{type(exc).__name__}: {exc}"[:300]}, 500)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        n = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(n) or b"{}")
+        client = get_client()
+        if u.path == "/download":
+            cid, mid, out = int(body["chat"]), int(body["id"]), body.get("out")
+            msg = call(client.get_messages(PeerChannel(cid), ids=mid))
+            if out:
+                os.makedirs(out, exist_ok=True)
+                target = os.path.join(out, f"{cid}_{mid}.mp4")
+            else:
+                os.makedirs(CACHE, exist_ok=True)
+                target = os.path.join(CACHE, f"{cid}_{mid}")
+            path = call(client.download_media(msg, file=target))
+            self._send({"path": path, "size": os.path.getsize(path)})
+        else:
+            self._send({"error": "unknown endpoint"}, 404)
+
+
+if __name__ == "__main__":
+    get_client()
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print(f"tgview_api listening on 127.0.0.1:{PORT}")
+    srv.serve_forever()
