@@ -59,6 +59,7 @@ window.__ModuleLoader__.load({
       chevL: '<path d="M11 7l-5 5 5 5M18 7l-5 5 5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
       chevR: '<path d="M13 7l5 5-5 5M6 7l5 5-5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
       refresh: '<path d="M20 12a8 8 0 1 1-3-6.3M20 4v5h-5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+      settings: '<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
       external: '<rect x="4" y="10" width="10" height="10" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M10 4h10v10M20 4l-8 8" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
     };
     const ic = (name, size = 18, color = null) =>
@@ -875,6 +876,8 @@ window.__ModuleLoader__.load({
       };
 
       const [cacheStats, setCacheStats] = useState(null);
+      const [scopeOpen, setScopeOpen] = useState(false);
+      const [scopeCheck, setScopeCheck] = useState([]);
       const refreshStats = useCallback(() => {
         getJson("/cache/stats").then(setCacheStats).catch(() => {});
       }, []);
@@ -891,6 +894,33 @@ window.__ModuleLoader__.load({
           })
           .catch((e) => showToast("清理失败：" + e));
       };
+      const openScope = () => {
+        getJson("/cache/scope")
+          .then((r) => {
+            let ids = r.ids;
+            if (!ids) {
+              ids = folders
+                .filter((f) => (r.defaultTitles || []).includes(f.title))
+                .map((f) => String(f.id));
+            }
+            setScopeCheck(ids || []);
+            setScopeOpen(true);
+          })
+          .catch(() => {
+            setScopeCheck([]);
+            setScopeOpen(true);
+          });
+      };
+
+      const saveScope = () => {
+        postJson("/cache/scope", { ids: scopeCheck })
+          .then(() => {
+            setScopeOpen(false);
+            showToast("缓存范围已保存");
+          })
+          .catch((e) => showToast("保存失败：" + e));
+      };
+
       const cleanAll = () => {
         if (!window.confirm("清空全部流缓存？（不动下载文件和文字镜像）")) return;
         postJson("/cache/clean", { mode: "streams-all" })
@@ -1089,6 +1119,11 @@ window.__ModuleLoader__.load({
                     h("div", { className: "sub" }, channel ? `${channel.participants ?? "?"} 位成员` : "")
                   ),
                   h("div", { className: "tgv-grow" }),
+                  h(
+                    "button",
+                    { className: "tgv-iconbtn", title: "缓存设置", onClick: openScope },
+                    ic("settings", 18)
+                  ),
                   h(
                     "button",
                     { className: "tgv-iconbtn", title: "刷新本频道消息", onClick: refreshChat },
@@ -1325,6 +1360,90 @@ window.__ModuleLoader__.load({
                         onPlayVlc: onPlayVlcPath,
                       })
                     )
+              )
+            )
+          : null,
+        scopeOpen
+          ? h(
+              "div",
+              { className: "tgv-modal", onClick: () => setScopeOpen(false) },
+              h(
+                "div",
+                {
+                  className: "inner",
+                  onClick: (e) => e.stopPropagation(),
+                  style: { maxWidth: 480 },
+                },
+                h(
+                  "div",
+                  {
+                    style: {
+                      padding: "14px 16px 6px",
+                      fontSize: 15,
+                      fontWeight: 700,
+                      color: "var(--dsw-alias-label-primary, #f5f5f5)",
+                    },
+                  },
+                  "缓存范围"
+                ),
+                h(
+                  "div",
+                  {
+                    style: {
+                      padding: "0 16px 10px",
+                      fontSize: 12,
+                      color: "var(--dsw-alias-label-secondary, #708499)",
+                    },
+                  },
+                  "勾选的分组才落本地（文字镜像 / 流缓存 / 缩略图）；未勾选的只读缓存不写。查看器里点开过的原图始终缓存。"
+                ),
+                h(
+                  "div",
+                  {
+                    style: {
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      padding: "0 16px 12px",
+                      maxHeight: "50vh",
+                      overflowY: "auto",
+                    },
+                  },
+                  [{ id: "all", title: "所有聊天" }, ...folders].map((f) =>
+                    h(
+                      "label",
+                      {
+                        key: f.id,
+                        style: {
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          fontSize: 13,
+                          color: "var(--dsw-alias-label-primary, #f5f5f5)",
+                          cursor: "pointer",
+                        },
+                      },
+                      h("input", {
+                        type: "checkbox",
+                        checked: scopeCheck.includes(String(f.id)),
+                        onChange: () =>
+                          setScopeCheck((old) =>
+                            old.includes(String(f.id))
+                              ? old.filter((x) => x !== String(f.id))
+                              : [...old, String(f.id)]
+                          ),
+                      }),
+                      f.title
+                    )
+                  )
+                ),
+                h(
+                  "div",
+                  { className: "bar" },
+                  h("div", { className: "tgv-grow" }),
+                  h("button", { className: "tgv-more", onClick: saveScope }, "保存"),
+                  h("button", { className: "tgv-more", onClick: () => setScopeOpen(false) }, "取消")
+                )
               )
             )
           : null,

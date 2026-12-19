@@ -120,6 +120,60 @@ def _evict_streams_to_cap():
             pass
     return removed
 
+
+# ---- 缓存范围：勾选哪些分组才落缓存（镜像/流/缩略图写入受控） ----
+SCOPE_JSON = os.path.join(CACHE, "scope.json")
+DEFAULT_SCOPE_TITLES = ["大大", "VIP", "乱乱"]
+_SCOPE_MEM = {"t": 0.0, "filters": None}
+
+
+def _scope_ids():
+    """用户勾选的分组 id 列表；没配置过返回 None（走默认标题匹配）。"""
+    try:
+        with open(SCOPE_JSON, "r", encoding="utf-8-sig") as f:
+            ids = json.load(f)
+        if isinstance(ids, list):
+            return [str(i) for i in ids]
+    except Exception:
+        pass
+    return None
+
+
+def _client_filters(client):
+    now = _time.time()
+    if _SCOPE_MEM["filters"] is None or now - _SCOPE_MEM["t"] > 60:
+        try:
+            _SCOPE_MEM["filters"] = call(client(GetDialogFiltersRequest()), 30)
+            _SCOPE_MEM["t"] = now
+        except Exception:
+            pass
+    return _SCOPE_MEM["filters"]
+
+
+def _scope_effective_ids(client):
+    ids = _scope_ids()
+    if ids is not None:
+        return ids
+    f = _client_filters(client)
+    ids = []
+    for x in ((f.filters if f else []) or []):
+        ti = txt(getattr(x, "title", None))
+        if ti in DEFAULT_SCOPE_TITLES and getattr(x, "id", None) is not None:
+            ids.append(str(x.id))
+    return ids
+
+
+def _chat_in_scope(client, cid):
+    ids = _scope_effective_ids(client)
+    if "all" in ids:
+        return True
+    f = _client_filters(client)
+    for x in ((f.filters if f else []) or []):
+        if str(getattr(x, "id", None)) in ids:
+            if cid in peer_ids(getattr(x, "include_peers", None)):
+                return True
+    return False
+
 # ---- 下载任务队列 ----
 import queue as _queue
 import time as _time
@@ -293,11 +347,11 @@ def txt(v):
     return inner if isinstance(inner, str) else str(v)
 
 
-def thumb_path(client, cid, mid):
+def thumb_path(client, cid, mid, persist=True):
     """取消息缩略图（缓存优先）；无缩略图返回 None。"""
     os.makedirs(CACHE, exist_ok=True)
-    target = os.path.join(CACHE, f"th_{cid}_{mid}.jpg")
-    if os.path.exists(target) and os.path.getsize(target) > 0:
+    target = os.path.join(CACHE, f"th_{cid}_{mid}.jpg" if persist else f"tmp_th_{cid}_{mid}.jpg")
+    if persist and os.path.exists(target) and os.path.getsize(target) > 0:
         return target
     msg = call(client.get_messages(PeerChannel(cid), ids=mid))
     media = getattr(msg, "media", None)
@@ -583,13 +637,14 @@ class Handler(BaseHTTPRequestHandler):
                         rows = [r for r in rows if r["id"] < int(before)]
                     self._send(rows[-limit:])
                     return
-                store = mir.setdefault("msgs", {})
-                old = {r["id"]: r for r in (store.get(mkey) or [])}
-                for r in rows:
-                    old[r["id"]] = r
-                store[mkey] = [old[k] for k in sorted(old)][-3000:]
-                mir["msgs"] = store
-                _mirror_save(cid, mir)
+                if _chat_in_scope(client, cid):
+                    store = mir.setdefault("msgs", {})
+                    old = {r["id"]: r for r in (store.get(mkey) or [])}
+                    for r in rows:
+                        old[r["id"]] = r
+                    store[mkey] = [old[k] for k in sorted(old)][-3000:]
+                    mir["msgs"] = store
+                    _mirror_save(cid, mir)
                 self._send(rows)
             elif u.path == "/media":
                 cid = int(q["chat"][0])
@@ -623,8 +678,9 @@ class Handler(BaseHTTPRequestHandler):
                         for t in (ft.topics or [])
                         if not getattr(t, "hidden", False)
                     ]
-                    mir["topics"] = rows
-                    _mirror_save(cid, mir)
+                    if _chat_in_scope(client, cid):
+                        mir["topics"] = rows
+                        _mirror_save(cid, mir)
                 except Exception:
                     rows = mir.get("topics") or []
                     if not rows:
@@ -634,6 +690,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(sorted(TASKS.values(), key=lambda t: -t.get("created", 0)))
             elif u.path == "/cache/stats":
                 self._send(_cache_stats())
+            elif u.path == "/cache/scope":
+                self._send({"ids": _scope_ids(), "defaultTitles": DEFAULT_SCOPE_TITLES})
             elif u.path == "/avatar":
                 pid = int(q["id"][0])
                 os.makedirs(AVATARS, exist_ok=True)
@@ -715,10 +773,11 @@ class Handler(BaseHTTPRequestHandler):
                     linked, tmsgs = got
                     tmsgs.sort(key=lambda x: x.id)
                     rows_out = {"chat": linked, "rows": [msg_row(m) for m in tmsgs]}
-                    store = mir.setdefault("threads", {})
-                    store[str(mid)] = rows_out
-                    mir["threads"] = store
-                    _mirror_save(cid, mir)
+                    if _chat_in_scope(client, cid):
+                        store = mir.setdefault("threads", {})
+                        store[str(mid)] = rows_out
+                        mir["threads"] = store
+                        _mirror_save(cid, mir)
                 else:
                     rows_out = (mir.get("threads") or {}).get(str(mid))
                 if not rows_out:
@@ -728,15 +787,23 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path in ("/thumb", "/thumbimg"):
                 cid = int(q["chat"][0])
                 mid = int(q["id"][0])
-                path = thumb_path(client, cid, mid)
+                persist = _chat_in_scope(client, cid)
+                path = thumb_path(client, cid, mid, persist)
                 if not path:
                     self._send({"error": "no thumbnail"}, 404)
                     return
-                if u.path == "/thumb":
-                    self._send({"path": path, "size": os.path.getsize(path)})
-                else:
-                    with open(path, "rb") as f:
-                        self._raw(f.read(), "image/jpeg")
+                try:
+                    if u.path == "/thumb":
+                        self._send({"path": path, "size": os.path.getsize(path)})
+                    else:
+                        with open(path, "rb") as f:
+                            self._raw(f.read(), "image/jpeg")
+                finally:
+                    if not persist:
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
             elif u.path == "/stream":
                 cid = int(q["chat"][0])
                 mid = int(q["id"][0])
@@ -771,8 +838,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
 
+                in_scope = _chat_in_scope(client, cid)
                 part_path = cache_path + ".part"
-                cf = open(part_path, "wb")
+                cf = open(part_path, "wb") if in_scope else None
 
                 class _Pipe:
                     """telethon 逐块回调写进 HTTP 响应 = 渐进式流式播放；同步落盘做流缓存。"""
@@ -783,21 +851,24 @@ class Handler(BaseHTTPRequestHandler):
                     def write(self, data):
                         self.h.wfile.write(data)
                         self.h.wfile.flush()
-                        cf.write(data)
+                        if cf is not None:
+                            cf.write(data)
 
                 try:
                     call(client.download_media(msg, file=_Pipe(self)), timeout=900)
-                    cf.close()
-                    os.replace(part_path, cache_path)
-                    with open(meta_path, "w", encoding="utf-8") as f:
-                        json.dump({"size": os.path.getsize(cache_path), "mime": mime}, f)
-                    try:
-                        _evict_streams_to_cap()
-                    except Exception:
-                        pass
+                    if cf is not None:
+                        cf.close()
+                        os.replace(part_path, cache_path)
+                        with open(meta_path, "w", encoding="utf-8") as f:
+                            json.dump({"size": os.path.getsize(cache_path), "mime": mime}, f)
+                        try:
+                            _evict_streams_to_cap()
+                        except Exception:
+                            pass
                 except Exception:
                     try:
-                        cf.close()
+                        if cf is not None:
+                            cf.close()
                     except Exception:
                         pass
                     try:
@@ -875,6 +946,14 @@ class Handler(BaseHTTPRequestHandler):
             _save_tasks()
             _q.put(key)
             self._send({"task": t})
+        elif u.path == "/cache/scope":
+            ids = body.get("ids")
+            if not isinstance(ids, list):
+                self._send({"error": "ids list required"}, 400)
+                return
+            with open(SCOPE_JSON, "w", encoding="utf-8") as f:
+                json.dump([str(i) for i in ids], f)
+            self._send({"ok": True, "ids": [str(i) for i in ids]})
         elif u.path == "/cache/clean":
             mode = body.get("mode", "lru")
             if mode == "streams-all":
