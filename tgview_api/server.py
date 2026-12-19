@@ -40,6 +40,85 @@ CACHE = os.path.abspath(
 AVATARS = os.path.join(CACHE, "avatars")
 STREAM_DIR = os.path.join(CACHE, "streams")
 DOWNLOADS_JSON = os.path.join(CACHE, "downloads.json")
+MIRROR_DIR = os.path.join(CACHE, "mirror")
+# 流缓存 LRU 上限：超了按最旧淘汰（手动清理按钮也以此为准）
+CACHE_CAP_BYTES = 200 * 1024 * 1024 * 1024
+
+
+def _mirror_path(cid):
+    return os.path.join(MIRROR_DIR, f"{cid}.json")
+
+
+def _mirror_load(cid):
+    try:
+        with open(_mirror_path(cid), "r", encoding="utf-8-sig") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _mirror_save(cid, obj):
+    os.makedirs(MIRROR_DIR, exist_ok=True)
+    with open(_mirror_path(cid), "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+
+
+def _dir_bytes(d, suffix=None):
+    total, count = 0, 0
+    try:
+        for n in os.listdir(d):
+            if suffix and not n.endswith(suffix):
+                continue
+            p = os.path.join(d, n)
+            if os.path.isfile(p):
+                total += os.path.getsize(p)
+                count += 1
+    except OSError:
+        pass
+    return total, count
+
+
+def _cache_stats():
+    s, sc = _dir_bytes(STREAM_DIR, ".mp4")
+    t, tc = _dir_bytes(CACHE, ".jpg")
+    a, ac = _dir_bytes(AVATARS)
+    m, mc = _dir_bytes(CACHE)
+    return {
+        "streams": {"bytes": s, "count": sc},
+        "thumbs": {"bytes": t, "count": tc},
+        "avatars": {"bytes": ac and a or 0, "count": ac},
+        "mirror": {"bytes": _dir_bytes(MIRROR_DIR, ".json")[0], "count": _dir_bytes(MIRROR_DIR, ".json")[1]},
+        "capBytes": CACHE_CAP_BYTES,
+    }
+
+
+def _evict_streams_to_cap():
+    """LRU：最旧的流缓存先删，直到总量低于上限。返回删除数。"""
+    try:
+        files = sorted(
+            (os.path.join(STREAM_DIR, n) for n in os.listdir(STREAM_DIR) if n.endswith(".mp4")),
+            key=lambda p: os.path.getmtime(p),
+        )
+    except OSError:
+        return 0
+    total = _cache_stats()["streams"]["bytes"]
+    removed = 0
+    for p in files:
+        if total <= CACHE_CAP_BYTES:
+            break
+        try:
+            sz = os.path.getsize(p)
+            os.remove(p)
+            for suf in (".meta", ".part"):
+                try:
+                    os.remove(p + suf)
+                except OSError:
+                    pass
+            total -= sz
+            removed += 1
+        except OSError:
+            pass
+    return removed
 
 # ---- 下载任务队列 ----
 import queue as _queue
@@ -107,6 +186,10 @@ def _worker():
 
 threading.Thread(target=_worker, daemon=True).start()
 _load_tasks()
+try:
+    _evict_streams_to_cap()
+except Exception:
+    pass
 
 
 def _find_vlc():
@@ -409,15 +492,23 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/dialogs":
                 limit = int(q.get("limit", ["60"])[0])
                 folder = q.get("folder", [None])[0]
-                rows = [dialog_row(d) for d in call(client.get_dialogs(limit=limit))]
-                if folder:
-                    f = call(client(GetDialogFiltersRequest()))
-                    flt = next((x for x in (f.filters or [])
-                                if getattr(x, "id", None) is not None and str(x.id) == folder), None)
-                    if flt is not None:
-                        inc = set(peer_ids(getattr(flt, "include_peers", None)))
-                        exc = set(peer_ids(getattr(flt, "exclude_peers", None)))
-                        rows = [r for r in rows if r["id"] in inc and r["id"] not in exc]
+                mir = _mirror_load(0)
+                rows = mir.get("dialogs") or []
+                try:
+                    rows = [dialog_row(d) for d in call(client.get_dialogs(limit=limit))]
+                    if folder:
+                        f = call(client(GetDialogFiltersRequest()))
+                        flt = next((x for x in (f.filters or [])
+                                    if getattr(x, "id", None) is not None and str(x.id) == folder), None)
+                        if flt is not None:
+                            inc = set(peer_ids(getattr(flt, "include_peers", None)))
+                            exc = set(peer_ids(getattr(flt, "exclude_peers", None)))
+                            rows = [r for r in rows if r["id"] in inc and r["id"] not in exc]
+                    mir["dialogs"] = rows
+                    _mirror_save(0, mir)
+                except Exception:
+                    if not rows:
+                        raise
                 self._send(rows)
             elif u.path == "/channel":
                 cid = int(q["id"][0])
@@ -478,8 +569,28 @@ class Handler(BaseHTTPRequestHandler):
                     quotes = await asyncio.gather(*(_quote(m) for m in msgs))
                     return msgs, quotes
 
-                msgs, quotes = call(_fetch(), 120)
-                self._send([msg_row(m, orig) for m, orig in zip(msgs, quotes)])
+                mir = _mirror_load(cid)
+                mkey = str(topic) if topic else "all"
+                try:
+                    msgs, quotes = call(_fetch(), 120)
+                    rows = [msg_row(m, orig) for m, orig in zip(msgs, quotes)]
+                except Exception:
+                    cached = (mir.get("msgs") or {}).get(mkey) or []
+                    if not cached:
+                        raise
+                    rows = cached
+                    if before:
+                        rows = [r for r in rows if r["id"] < int(before)]
+                    self._send(rows[-limit:])
+                    return
+                store = mir.setdefault("msgs", {})
+                old = {r["id"]: r for r in (store.get(mkey) or [])}
+                for r in rows:
+                    old[r["id"]] = r
+                store[mkey] = [old[k] for k in sorted(old)][-3000:]
+                mir["msgs"] = store
+                _mirror_save(cid, mir)
+                self._send(rows)
             elif u.path == "/media":
                 cid = int(q["chat"][0])
                 mid = int(q["id"][0])
@@ -493,26 +604,36 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"path": path, "size": size})
             elif u.path == "/topics":
                 cid = int(q["id"][0])
-                ft = call(
-                    client(
-                        GetForumTopicsRequest(
-                            peer=PeerChannel(cid), offset_date=None, offset_id=0, offset_topic=0, limit=100
-                        )
-                    ),
-                    60,
-                )
-                rows = [
-                    {
-                        "id": t.id,
-                        "title": txt(getattr(t, "title", None)) or f"话题 {t.id}",
-                        "top_message": getattr(t, "top_message", None),
-                    }
-                    for t in (ft.topics or [])
-                    if not getattr(t, "hidden", False)
-                ]
+                mir = _mirror_load(cid)
+                try:
+                    ft = call(
+                        client(
+                            GetForumTopicsRequest(
+                                peer=PeerChannel(cid), offset_date=None, offset_id=0, offset_topic=0, limit=100
+                            )
+                        ),
+                        60,
+                    )
+                    rows = [
+                        {
+                            "id": t.id,
+                            "title": txt(getattr(t, "title", None)) or f"话题 {t.id}",
+                            "top_message": getattr(t, "top_message", None),
+                        }
+                        for t in (ft.topics or [])
+                        if not getattr(t, "hidden", False)
+                    ]
+                    mir["topics"] = rows
+                    _mirror_save(cid, mir)
+                except Exception:
+                    rows = mir.get("topics") or []
+                    if not rows:
+                        raise
                 self._send(rows)
             elif u.path == "/downloads":
                 self._send(sorted(TASKS.values(), key=lambda t: -t.get("created", 0)))
+            elif u.path == "/cache/stats":
+                self._send(_cache_stats())
             elif u.path == "/avatar":
                 pid = int(q["id"][0])
                 os.makedirs(AVATARS, exist_ok=True)
@@ -584,13 +705,26 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     return linked, list(res.messages or [])
 
-                got = call(_t(), 120)
-                if not got:
+                mir = _mirror_load(cid)
+                rows_out = None
+                try:
+                    got = call(_t(), 120)
+                except Exception:
+                    got = None
+                if got:
+                    linked, tmsgs = got
+                    tmsgs.sort(key=lambda x: x.id)
+                    rows_out = {"chat": linked, "rows": [msg_row(m) for m in tmsgs]}
+                    store = mir.setdefault("threads", {})
+                    store[str(mid)] = rows_out
+                    mir["threads"] = store
+                    _mirror_save(cid, mir)
+                else:
+                    rows_out = (mir.get("threads") or {}).get(str(mid))
+                if not rows_out:
                     self._send({"error": "no discussion"}, 404)
                     return
-                linked, tmsgs = got
-                tmsgs.sort(key=lambda x: x.id)
-                self._send({"chat": linked, "rows": [msg_row(m) for m in tmsgs]})
+                self._send(rows_out)
             elif u.path in ("/thumb", "/thumbimg"):
                 cid = int(q["chat"][0])
                 mid = int(q["id"][0])
@@ -657,6 +791,10 @@ class Handler(BaseHTTPRequestHandler):
                     os.replace(part_path, cache_path)
                     with open(meta_path, "w", encoding="utf-8") as f:
                         json.dump({"size": os.path.getsize(cache_path), "mime": mime}, f)
+                    try:
+                        _evict_streams_to_cap()
+                    except Exception:
+                        pass
                 except Exception:
                     try:
                         cf.close()
@@ -737,6 +875,40 @@ class Handler(BaseHTTPRequestHandler):
             _save_tasks()
             _q.put(key)
             self._send({"task": t})
+        elif u.path == "/cache/clean":
+            mode = body.get("mode", "lru")
+            if mode == "streams-all":
+                removed = 0
+                try:
+                    for n in os.listdir(STREAM_DIR):
+                        if n.endswith((".mp4", ".part", ".meta")):
+                            try:
+                                os.remove(os.path.join(STREAM_DIR, n))
+                                removed += 1
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            elif mode == "age":
+                days = float(body.get("days", 30))
+                cutoff = _time.time() - days * 86400
+                removed = 0
+                try:
+                    for n in os.listdir(STREAM_DIR):
+                        if not n.endswith((".mp4", ".part", ".meta")):
+                            continue
+                        p = os.path.join(STREAM_DIR, n)
+                        if os.path.getmtime(p) < cutoff:
+                            try:
+                                os.remove(p)
+                                removed += 1
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            else:
+                removed = _evict_streams_to_cap()
+            self._send({"removed": removed, "stats": _cache_stats()})
         elif u.path == "/play":
             path = body.get("path")
             chat, mid = body.get("chat"), body.get("id")

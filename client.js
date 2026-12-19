@@ -847,6 +847,33 @@ window.__ModuleLoader__.load({
           .catch((e) => showToast("VLC 播放失败：" + e));
       };
 
+      const [cacheStats, setCacheStats] = useState(null);
+      const refreshStats = useCallback(() => {
+        getJson("/cache/stats").then(setCacheStats).catch(() => {});
+      }, []);
+      useEffect(() => {
+        if (showDl) refreshStats();
+      }, [showDl, refreshStats]);
+      const gb = (b) => ((b || 0) / 1073741824).toFixed(1);
+      const mb = (b) => Math.round((b || 0) / 1048576);
+      const cleanLru = () => {
+        postJson("/cache/clean", { mode: "lru" })
+          .then((r) => {
+            setCacheStats(r.stats);
+            showToast("超上限清理：" + r.removed + " 条");
+          })
+          .catch((e) => showToast("清理失败：" + e));
+      };
+      const cleanAll = () => {
+        if (!window.confirm("清空全部流缓存？（不动下载文件和文字镜像）")) return;
+        postJson("/cache/clean", { mode: "streams-all" })
+          .then((r) => {
+            setCacheStats(r.stats);
+            showToast("流缓存已清空");
+          })
+          .catch((e) => showToast("清理失败：" + e));
+      };
+
       /** 弹出播放/看图（全屏查看器） */
       const onExpand = (m) => {
         if (!chatId) return;
@@ -1150,6 +1177,22 @@ window.__ModuleLoader__.load({
                     )
                   )
                 : null,
+              h(
+                "div",
+                { className: "tgv-dldirrow" },
+                h("span", { className: "tgv-dllabel" }, "缓存"),
+                h(
+                  "span",
+                  { className: "tgv-dlmeta", style: { flex: 1, margin: 0 } },
+                  cacheStats
+                    ? "流 " + gb(cacheStats.streams.bytes) + "GB(" + cacheStats.streams.count +
+                      " 条) · 缩略 " + mb(cacheStats.thumbs.bytes) + "MB · 镜像 " + mb(cacheStats.mirror.bytes) +
+                      "MB · 上限 " + gb(cacheStats.capBytes) + "GB"
+                    : ""
+                ),
+                h("button", { className: "tgv-dlact", onClick: cleanLru }, "清理超上限"),
+                h("button", { className: "tgv-dlact", onClick: cleanAll }, "清流缓存")
+              ),
               h(
                 "div",
                 { className: "tgv-dllist" },
