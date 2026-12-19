@@ -423,8 +423,8 @@ def _pfjob_videos(cid):
 
 
 _WLOG = os.path.join(CACHE, "worker-log.txt")
-# 本轮被看门狗踢掉的 mid：worker 拿到就跳过，下轮 kick 再试
-_SKIP = set()
+# 被看门狗踢掉的 mid：{tries, kind}；tries<3 自愈线程会重新排队，3 次封顶不再试
+_SKIP = {}
 # 视频熔断：节点掐大传输时连卡 3 次就暂停视频队列 10 分钟，别空转烧队列
 _VPAUSE = {"until": 0.0, "fails": 0}
 
@@ -450,7 +450,8 @@ async def _worker_main():
         t = await asyncio.to_thread(_q.get)
         kind = t.get("kind")
         task = None
-        if kind in ("pfimg", "pfvid") and (t.get("chat"), t.get("mid")) in _SKIP:
+        _sk = _SKIP.get((t.get("chat"), t.get("mid")))
+        if kind in ("pfimg", "pfvid") and _sk and _sk.get("tries", 0) >= 3:
             _q.task_done()
             continue
         if kind == "pfvid" and _time.time() < _VPAUSE["until"]:
@@ -485,7 +486,8 @@ async def _worker_main():
                                 last = sz
                             if idle >= 120:
                                 _wlog(f"  idle-skip {kind} {cid}_{mid} sz={sz}")
-                                _SKIP.add((cid, mid))
+                                _e = _SKIP.get((cid, mid)) or {}
+                                _SKIP[(cid, mid)] = {"kind": kind, "tries": _e.get("tries", 0) + 1}
                                 if kind == "pfvid":
                                     _VPAUSE["fails"] += 1
                                     if _VPAUSE["fails"] >= 3:
@@ -557,6 +559,27 @@ async def _worker_main():
             if task is not None:
                 _save_tasks()
             _q.task_done()
+
+
+def _self_heal():
+    """熔断窗口过且队列空时，把 tries<3 的被跳过任务重新排队（省手动重 kick）。"""
+    while True:
+        _time.sleep(600)
+        try:
+            if _time.time() < _VPAUSE["until"]:
+                continue
+            if _q.qsize() > 0:
+                continue
+            for (cid, mid), v in list(_SKIP.items()):
+                if v.get("tries", 0) >= 3:
+                    continue
+                _q.put({"kind": v.get("kind", "pfvid"), "chat": cid, "mid": mid})
+                _wlog(f"  heal requeue {cid}_{mid} try={v.get('tries', 0) + 1}")
+        except Exception:
+            pass
+
+
+threading.Thread(target=_self_heal, daemon=True).start()
 
 
 def _worker():
