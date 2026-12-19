@@ -248,6 +248,29 @@ window.__ModuleLoader__.load({
     const fmtSep = (iso) =>
       new Date(iso).toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" });
 
+    /** 正文裸链接渲染成可点 <a>（fidelity 遗留项） */
+    const URL_RE = /(https?:\/\/[^\s<>"')]+)/g;
+    const linkify = (s) => {
+      if (!s) return [s];
+      const out = [];
+      let last = 0;
+      const str = String(s);
+      str.replace(URL_RE, (m, url, idx) => {
+        if (idx > last) out.push(str.slice(last, idx));
+        out.push(
+          h(
+            "a",
+            { href: url, target: "_blank", rel: "noreferrer", style: { color: "var(--dsw-alias-brand-primary, #2aabee)" } },
+            url
+          )
+        );
+        last = idx + url.length;
+        return m;
+      });
+      if (last < str.length) out.push(str.slice(last));
+      return out;
+    };
+
     const mediaKind = (m) => {
       const md = m.media;
       if (!md) return null;
@@ -451,7 +474,7 @@ window.__ModuleLoader__.load({
           ms.map(cell)
         ),
       ];
-      if (cap) inner.push(h("div", { className: "tgv-cap", key: "c" }, cap));
+      if (cap) inner.push(h("div", { className: "tgv-cap", key: "c" }, linkify(cap)));
       inner.push(
         h(
           "div",
@@ -497,7 +520,7 @@ window.__ModuleLoader__.load({
       if (kind === "video") inner.push(h(VideoCard, { m, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc, key: "v" }));
       else if (kind === "image") inner.push(h(PhotoCard, { m, chatId, onPlay: onExpand, key: "p" }));
       else if (kind === "file") inner.push(h(FileCard, { m, dl, onDownload, key: "f" }));
-      if (m.text) inner.push(h("div", { className: "tgv-cap", key: "t" }, m.text));
+      if (m.text) inner.push(h("div", { className: "tgv-cap", key: "t" }, linkify(m.text)));
       if (m.comments > 0 && onThread)
         inner.push(
           h(
