@@ -422,6 +422,21 @@ def _pfjob_videos(cid):
         _PF_SEM.release()
 
 
+_WLOG = os.path.join(CACHE, "worker-log.txt")
+# 本轮被看门狗踢掉的 mid：worker 拿到就跳过，下轮 kick 再试
+_SKIP = set()
+# 视频熔断：节点掐大传输时连卡 3 次就暂停视频队列 10 分钟，别空转烧队列
+_VPAUSE = {"until": 0.0, "fails": 0}
+
+
+def _wlog(msg):
+    try:
+        with open(_WLOG, "a", encoding="utf-8") as f:
+            f.write(_time.strftime("%H:%M:%S ") + f"w{threading.get_ident() % 1000} " + msg + "\n")
+    except OSError:
+        pass
+
+
 async def _worker_main():
     """独立连接 worker：自有 loop + 自有 telethon client，5 路真并行。"""
     from opentele2.tl import TelegramClient as OpenteleClient
@@ -435,6 +450,13 @@ async def _worker_main():
         t = await asyncio.to_thread(_q.get)
         kind = t.get("kind")
         task = None
+        if kind in ("pfimg", "pfvid") and (t.get("chat"), t.get("mid")) in _SKIP:
+            _q.task_done()
+            continue
+        if kind == "pfvid" and _time.time() < _VPAUSE["until"]:
+            _q.task_done()
+            continue
+        _wlog(f"start {kind} {t.get('chat')}_{t.get('mid')}")
         try:
             if kind in ("pfimg", "pfvid"):
                 cid, mid = t.get("chat"), t.get("mid")
@@ -442,7 +464,9 @@ async def _worker_main():
                 ok = True
                 try:
                     if not _media_existing(cid, mid):
+                        _wlog(f"  getmsg {cid}_{mid}")
                         msg = await cl.get_messages(PeerChannel(cid), ids=mid)
+                        _wlog(f"  msg ok {cid}_{mid}")
                         # 看门狗：传输中断连（120s 无字节动静）就取消换下一个；总上限 40 分钟
                         fut = asyncio.ensure_future(cl.download_media(msg, file=p))
                         last = -1
@@ -459,13 +483,16 @@ async def _worker_main():
                                 idle = 0
                                 last = sz
                             if idle >= 120:
+                                _wlog(f"  idle-skip {kind} {cid}_{mid} sz={sz}")
+                                _SKIP.add((cid, mid))
+                                if kind == "pfvid":
+                                    _VPAUSE["fails"] += 1
+                                    if _VPAUSE["fails"] >= 3:
+                                        _VPAUSE["until"] = _time.time() + 600
+                                        _VPAUSE["fails"] = 0
+                                        _wlog("  video queue paused 600s (node throttling big transfers)")
                                 fut.cancel()
-                                # cancel 对卡死的网络等待不生效：断连重连，卡死协程随连接死掉
-                                try:
-                                    await cl.disconnect()
-                                    await cl.connect()
-                                except Exception:
-                                    pass
+                                # 不重连（opentele 断连重连会挂死 worker）：拉黑该 mid，worker 拿下一个
                                 break
                         # 总上限按文件体量估（300KB/s 假设），地板 10 分钟天花板 40 分钟
                         _cap = int(min(2400, max(600, _msg_size(msg) / 300000))) if _msg_size(msg) else 600
@@ -478,12 +505,17 @@ async def _worker_main():
                     except OSError:
                         pass
                 if ok:
+                    _wlog(f"  done {kind} {cid}_{mid}")
+                    if kind == "pfvid":
+                        _VPAUSE["fails"] = 0
                     if kind == "pfvid":
                         st = _pfv_state(cid) or {}
                         _pfv_update(cid, vidsDone=(st.get("vidsDone") or 0) + 1)
                     else:
                         st = _pf_state(cid) or {}
                         _pf_update(cid, imgsDone=(st.get("imgsDone") or 0) + 1)
+                else:
+                    _wlog(f"  fail {cid}_{mid}")
             else:
                 task = TASKS.get(t["id"])
                 if not task:
@@ -508,6 +540,7 @@ async def _worker_main():
                 task["progress"] = 1
                 task["message"] = ""
         except Exception as exc:
+            _wlog(f"  exc {t.get('chat')}_{t.get('mid')} {type(exc).__name}: {exc}"[:160])
             if task is not None:
                 task["status"] = "error"
                 task["message"] = f"{type(exc).__name}: {exc}"[:200]
