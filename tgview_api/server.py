@@ -420,10 +420,25 @@ async def _worker_main():
                 try:
                     if not _media_existing(cid, mid):
                         msg = await cl.get_messages(PeerChannel(cid), ids=mid)
-                        # 单文件 20 分钟上限：挂死的下载别拖冻结整个池子
-                        await asyncio.wait_for(
-                            cl.download_media(msg, file=p), 1200
-                        )
+                        # 看门狗：传输中断连（120s 无字节动静）就取消换下一个；总上限 40 分钟
+                        fut = asyncio.ensure_future(cl.download_media(msg, file=p))
+                        last = -1
+                        idle = 0
+                        while not fut.done():
+                            await asyncio.sleep(10)
+                            try:
+                                sz = os.path.getsize(p)
+                            except OSError:
+                                sz = 0
+                            if sz == last:
+                                idle += 10
+                            else:
+                                idle = 0
+                                last = sz
+                            if idle >= 120:
+                                fut.cancel()
+                                break
+                        await asyncio.wait_for(fut, 2400)
                 except Exception:
                     ok = False
                     try:
