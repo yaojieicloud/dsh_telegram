@@ -83,16 +83,32 @@ window.__ModuleLoader__.load({
       .tgv-fab:hover { background: var(--dsw-alias-bg-layer-1, #141d27); }
       .tgv-root { position: relative; }
       .tgv-dlpanel { position: absolute; inset: 0; z-index: 40; background: var(--dsw-alias-bg-base, #0e1621); display: flex; flex-direction: column; }
-      .tgv-dlhead { display: flex; gap: 8px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1, #1b2735); flex-wrap: wrap; }
-      .tgv-dltitle { font-size: 15px; font-weight: 600; color: var(--dsw-alias-label-primary, #f5f5f5); margin-right: 4px; }
-      .tgv-dldir { flex: 1; min-width: 220px; background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #22303c); border-radius: 8px; color: var(--dsw-alias-label-primary, #f5f5f5); padding: 6px 10px; font-size: 13px; outline: none; }
-      .tgv-dllist { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
-      .tgv-dlrow { background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #1b2735); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
-      .tgv-dlname { font-size: 13px; color: var(--dsw-alias-label-primary, #f5f5f5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .tgv-dlmeta { font-size: 12px; color: var(--dsw-alias-label-secondary, #708499); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .tgv-dlbar { height: 6px; border-radius: 3px; background: var(--dsw-alias-bg-layer-2, #202b36); overflow: hidden; }
+      .tgv-dltop { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; }
+      .tgv-dltitle { font-size: 16px; font-weight: 700; color: var(--dsw-alias-label-primary, #f5f5f5); }
+      .tgv-dlcount { font-size: 12px; color: var(--dsw-alias-label-secondary, #708499); }
+      .tgv-dlgrow { flex: 1; }
+      .tgv-dldirrow { display: flex; gap: 8px; align-items: center; padding: 0 16px 10px; }
+      .tgv-dllabel { font-size: 12px; color: var(--dsw-alias-label-secondary, #708499); flex: none; }
+      .tgv-dldir { flex: 1; min-width: 0; background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #22303c); border-radius: 8px; color: var(--dsw-alias-label-primary, #f5f5f5); padding: 7px 10px; font-size: 13px; outline: none; }
+      .tgv-dldir:focus { border-color: var(--dsw-alias-brand-primary, #2aabee); }
+      .tgv-dlrecents { display: flex; gap: 6px; padding: 0 16px 10px; flex-wrap: wrap; }
+      .tgv-dllist { flex: 1; overflow-y: auto; padding: 4px 16px 16px; display: flex; flex-direction: column; gap: 8px; }
+      .tgv-dlrow { background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #1b2735); border-radius: 10px; padding: 10px 12px; }
+      .tgv-dlrow1 { display: flex; align-items: center; gap: 8px; }
+      .tgv-dlname { font-size: 13px; color: var(--dsw-alias-label-primary, #f5f5f5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+      .tgv-dlpct { font-size: 11px; color: var(--dsw-alias-label-secondary, #708499); flex: none; }
+      .tgv-dlpill { flex: none; font-size: 11px; border-radius: 999px; padding: 2px 8px; color: #fff; }
+      .tgv-dlpill.q { background: var(--dsw-alias-bg-layer-2, #202b36); color: var(--dsw-alias-label-secondary, #708499); }
+      .tgv-dlpill.d { background: var(--dsw-alias-brand-primary, #2aabee); }
+      .tgv-dlpill.ok { background: #3f9e6e; }
+      .tgv-dlpill.err { background: #f05353; }
+      .tgv-dlmeta { font-size: 12px; color: var(--dsw-alias-label-secondary, #708499); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .tgv-dlbar { height: 5px; border-radius: 3px; background: var(--dsw-alias-bg-layer-2, #202b36); overflow: hidden; margin-top: 8px; }
       .tgv-dlfill { height: 100%; background: var(--dsw-alias-brand-primary, #2aabee); transition: width .3s; }
-      .tgv-dlacts { display: flex; gap: 8px; }
+      .tgv-dlacts { display: flex; gap: 8px; margin-top: 8px; }
+      .tgv-dlact { background: var(--dsw-alias-bg-layer-2, #202b36); border: none; border-radius: 8px; color: var(--dsw-alias-label-primary, #f5f5f5); font-size: 12px; padding: 5px 12px; cursor: pointer; }
+      .tgv-dlact:hover { background: var(--dsw-alias-bg-layer-1, #141d27); }
+      .tgv-dlempty { margin: 40px auto; text-align: center; color: var(--dsw-alias-label-secondary, #708499); font-size: 13px; }
       .tgv-dlbadge { position: absolute; top: 2px; right: 2px; min-width: 14px; height: 14px; border-radius: 7px; background: #f05353; color: #fff; font-size: 10px; line-height: 14px; text-align: center; padding: 0 3px; }
       .tgv-rail { border-right: 1px solid var(--dsw-alias-border-l1, #101921); display: flex; flex-direction: column; align-items: center; padding: 8px 0; gap: 4px; overflow-y: auto; }
       .tgv-rail-item { width: 56px; padding: 8px 0 6px; border-radius: 8px; text-align: center; cursor: pointer; position: relative; flex: none; }
@@ -461,30 +477,45 @@ window.__ModuleLoader__.load({
     };
 
     /** 下载任务行 */
-    const DlRow = ({ t, onPlay }) => {
+    const DlRow = ({ t, title, onPlay, onRetry }) => {
       const pct = Math.round((t.progress || 0) * 100);
-      const statusText =
+      const pill =
         t.status === "done"
-          ? "完成 · " + fmtSize(t.size)
+          ? { c: "ok", s: "完成" }
           : t.status === "error"
-            ? "失败"
+            ? { c: "err", s: "失败" }
             : t.status === "downloading"
-              ? "下载中 " + pct + "%"
-              : "排队中";
+              ? { c: "d", s: "下载中" }
+              : { c: "q", s: "排队中" };
+      const meta =
+        (title ? title + " · #" + t.mid : "#" + t.mid) +
+        (t.status === "done"
+          ? " · " + fmtSize(t.size)
+          : t.status === "downloading"
+            ? " · " + fmtSize(t.done) + " / " + fmtSize(t.total)
+            : "") +
+        (t.status === "done" && t.path ? " · " + t.path : t.message ? " · " + t.message : "");
       return h(
         "div",
         { className: "tgv-dlrow" },
-        h("div", { className: "tgv-dlname", title: t.name }, t.name),
         h(
           "div",
-          { className: "tgv-dlmeta", title: t.path || t.message },
-          statusText + (t.message ? " · " + t.message : "") + (t.status === "done" && t.path ? " · " + t.path : "")
+          { className: "tgv-dlrow1" },
+          h("span", { className: "tgv-dlname", title: t.name }, t.name),
+          t.status === "downloading" ? h("span", { className: "tgv-dlpct" }, pct + "%") : null,
+          h("span", { className: "tgv-dlpill " + pill.c }, pill.s)
         ),
+        h("div", { className: "tgv-dlmeta", title: t.path || t.message }, meta),
         t.status === "downloading" || t.status === "queued"
           ? h("div", { className: "tgv-dlbar" }, h("div", { className: "tgv-dlfill", style: { width: pct + "%" } }))
           : null,
-        t.status === "done"
-          ? h("div", { className: "tgv-dlacts" }, h("button", { className: "tgv-more", onClick: () => onPlay(t) }, "播放"))
+        t.status === "done" || t.status === "error"
+          ? h(
+              "div",
+              { className: "tgv-dlacts" },
+              t.status === "done" ? h("button", { className: "tgv-dlact", onClick: () => onPlay(t) }, "播放") : null,
+              t.status === "error" ? h("button", { className: "tgv-dlact", onClick: () => onRetry(t) }, "重试") : null
+            )
           : null
       );
     };
@@ -746,6 +777,12 @@ window.__ModuleLoader__.load({
             ? "image"
             : "video";
         setViewer({ url: API + "/file?path=" + encodeURIComponent(t.path), kind, msg: null });
+      };
+
+      const retryTask = (t) => {
+        postJson("/download", { chat: t.chat, id: t.mid, out: dlDir })
+          .then(() => refreshDownloads())
+          .catch((e) => showToast("重试失败：" + e));
       };
 
       /** 弹出播放/看图（全屏查看器） */
@@ -1026,26 +1063,42 @@ window.__ModuleLoader__.load({
               { className: "tgv-dlpanel" },
               h(
                 "div",
-                { className: "tgv-dlhead" },
+                { className: "tgv-dltop" },
                 h("span", { className: "tgv-dltitle" }, "下载"),
-                h("input", { className: "tgv-dldir", value: dlDir, placeholder: "下载目录", onChange: (e) => setDlDir(e.target.value) }),
-                h("button", { className: "tgv-more", onClick: saveDir }, "保存"),
-                recentDirs.map((d) =>
-                  h(
-                    "button",
-                    { key: d, className: "tgv-fchip", onClick: () => setDlDir(d), title: d },
-                    d.split("\\").filter(Boolean).pop() || d
-                  )
-                ),
-                h("div", { className: "tgv-grow" }),
-                h("button", { className: "tgv-more", onClick: () => setShowDl(false) }, "关闭")
+                h("span", { className: "tgv-dlcount" }, downloads.length + " 个任务 · " + dlActive + " 进行中"),
+                h("div", { className: "tgv-dlgrow" }),
+                h("button", { className: "tgv-dlact", onClick: () => setShowDl(false) }, "关闭")
               ),
+              h(
+                "div",
+                { className: "tgv-dldirrow" },
+                h("span", { className: "tgv-dllabel" }, "保存到"),
+                h("input", { className: "tgv-dldir", value: dlDir, placeholder: "下载目录", onChange: (e) => setDlDir(e.target.value) }),
+                h("button", { className: "tgv-dlact", onClick: saveDir }, "保存")
+              ),
+              recentDirs.length
+                ? h(
+                    "div",
+                    { className: "tgv-dlrecents" },
+                    recentDirs.map((d) =>
+                      h("button", { key: d, className: "tgv-dlact", onClick: () => setDlDir(d), title: d }, d.split("\\").filter(Boolean).pop() || d)
+                    )
+                  )
+                : null,
               h(
                 "div",
                 { className: "tgv-dllist" },
                 downloads.length === 0
-                  ? h("div", { className: "tgv-empty" }, "暂无下载任务")
-                  : downloads.map((t) => h(DlRow, { t, key: t.id, onPlay: playLocal }))
+                  ? h("div", { className: "tgv-dlempty" }, "暂无下载任务")
+                  : downloads.map((t) =>
+                      h(DlRow, {
+                        t,
+                        key: t.id,
+                        title: (dialogs.find((d) => d.id === t.chat) || {}).title,
+                        onPlay: playLocal,
+                        onRetry: retryTask,
+                      })
+                    )
               )
             )
           : null,
