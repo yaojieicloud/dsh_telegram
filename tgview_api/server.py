@@ -483,9 +483,12 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/media":
                 cid = int(q["chat"][0])
                 mid = int(q["id"][0])
-                msg = call(client.get_messages(PeerChannel(cid), ids=mid))
                 os.makedirs(CACHE, exist_ok=True)
-                path = call(client.download_media(msg, file=os.path.join(CACHE, f"{cid}_{mid}")))
+                path = os.path.join(CACHE, f"{cid}_{mid}")
+                # 原图缓存优先：拉过一次落盘，之后零网络
+                if not (os.path.exists(path) and os.path.getsize(path) > 0):
+                    msg = call(client.get_messages(PeerChannel(cid), ids=mid))
+                    path = call(client.download_media(msg, file=path))
                 size = os.path.getsize(path)
                 self._send({"path": path, "size": size})
             elif u.path == "/topics":
