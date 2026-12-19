@@ -35,6 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL_SESSION = r"C:\Users\Yaojie\.dsh\skills\tg-download\session.txt"
 CACHE = os.path.abspath(os.path.join(HERE, "..", "cache"))
 AVATARS = os.path.join(CACHE, "avatars")
+STREAM_DIR = os.path.join(CACHE, "streams")
 DOWNLOADS_JSON = os.path.join(CACHE, "downloads.json")
 
 # ---- 下载任务队列 ----
@@ -343,6 +344,37 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _serve_file(self, p, mime):
+        """带 Range 的本地文件服务（/file 与流缓存共用）。"""
+        import shutil
+
+        with open(p, "rb") as f:
+            f.seek(0, 2)
+            total = f.tell()
+            f.seek(0)
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                start = int(rng[6:].split("-")[0] or 0)
+                end = int(rng[6:].split("-")[1]) if "-" in rng[6:] and rng[6:].split("-")[1] else total - 1
+                end = min(end, total - 1)
+                self.send_response(206)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(end - start + 1))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                f.seek(start)
+                shutil.copyfileobj(f, self.wfile, 64 * 1024)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(total))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                shutil.copyfileobj(f, self.wfile, 64 * 1024)
+
     def do_OPTIONS(self):
         # 浏览器对带 JSON body 的 POST 先发 CORS 预检；不接就直接 Failed to fetch
         self.send_response(204)
@@ -579,6 +611,12 @@ class Handler(BaseHTTPRequestHandler):
                 elif mk == "MessageMediaDocument":
                     mime = media.document.mime_type or "video/mp4"
                     size = media.document.size
+                # 流缓存命中：第二次起走本地磁盘全速（带 Range，可拖进度条）
+                os.makedirs(STREAM_DIR, exist_ok=True)
+                cache_path = os.path.join(STREAM_DIR, f"{cid}_{mid}.mp4")
+                if size and os.path.exists(cache_path) and os.path.getsize(cache_path) == size:
+                    self._serve_file(cache_path, mime)
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
                 if size:
@@ -586,8 +624,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
 
+                part_path = cache_path + ".part"
+                cf = open(part_path, "wb")
+
                 class _Pipe:
-                    """telethon 逐块回调写进 HTTP 响应 = 渐进式流式播放。"""
+                    """telethon 逐块回调写进 HTTP 响应 = 渐进式流式播放；同步落盘做流缓存。"""
 
                     def __init__(self, handler):
                         self.h = handler
@@ -595,11 +636,21 @@ class Handler(BaseHTTPRequestHandler):
                     def write(self, data):
                         self.h.wfile.write(data)
                         self.h.wfile.flush()
+                        cf.write(data)
 
                 try:
                     call(client.download_media(msg, file=_Pipe(self)), timeout=900)
+                    cf.close()
+                    os.replace(part_path, cache_path)
                 except Exception:
-                    pass
+                    try:
+                        cf.close()
+                    except Exception:
+                        pass
+                    try:
+                        os.remove(part_path)
+                    except Exception:
+                        pass
                 return
             elif u.path == "/file":
                 p = os.path.realpath(q["path"][0])
@@ -613,32 +664,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 mime = "image/jpeg" if p.endswith((".jpg", ".jpeg", ".png")) else \
                     ("video/mp4" if p.endswith(".mp4") else "application/octet-stream")
-                import shutil
-
-                with open(p, "rb") as f:
-                    f.seek(0, 2)
-                    total = f.tell()
-                    f.seek(0)
-                    rng = self.headers.get("Range")
-                    if rng and rng.startswith("bytes="):
-                        start = int(rng[6:].split("-")[0] or 0)
-                        end = int(rng[6:].split("-")[1]) if "-" in rng[6:] and rng[6:].split("-")[1] else total - 1
-                        end = min(end, total - 1)
-                        self.send_response(206)
-                        self.send_header("Content-Type", mime)
-                        self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-                        self.send_header("Content-Length", str(end - start + 1))
-                        self.send_header("Accept-Ranges", "bytes")
-                        self.end_headers()
-                        f.seek(start)
-                        shutil.copyfileobj(f, self.wfile, 64 * 1024)
-                    else:
-                        self.send_response(200)
-                        self.send_header("Content-Type", mime)
-                        self.send_header("Content-Length", str(total))
-                        self.send_header("Accept-Ranges", "bytes")
-                        self.end_headers()
-                        shutil.copyfileobj(f, self.wfile, 64 * 1024)
+                self._serve_file(p, mime)
                 return
             else:
                 self._send({"error": "unknown endpoint"}, 404)
