@@ -602,10 +602,14 @@ class Handler(BaseHTTPRequestHandler):
                             bv = int(before)
                             kw2["offset_id"] = bv
                             kw2["max_id"] = bv
-                        res = await client(
-                            GetRepliesRequest(peer=PeerChannel(cid), msg_id=tv, **kw2)
-                        )
-                        msgs = list(res.messages or [])
+                        try:
+                            res = await client(
+                                GetRepliesRequest(peer=PeerChannel(cid), msg_id=tv, **kw2)
+                            )
+                            msgs = list(res.messages or [])
+                        except Exception:
+                            # 话题号已失效（被删/过期）：交外层走镜像/空兜底，别 500
+                            return (None, None)
                     else:
                         msgs = list(await client.get_messages(PeerChannel(cid), limit=limit, **kw))
                     # telethon 回的是新→旧；会话流要旧→新
@@ -625,18 +629,28 @@ class Handler(BaseHTTPRequestHandler):
 
                 mir = _mirror_load(cid)
                 mkey = str(topic) if topic else "all"
-                try:
-                    msgs, quotes = call(_fetch(), 120)
-                    rows = [msg_row(m, orig) for m, orig in zip(msgs, quotes)]
-                except Exception:
+                def _send_cached():
                     cached = (mir.get("msgs") or {}).get(mkey) or []
                     if not cached:
-                        raise
-                    rows = cached
+                        return False
+                    rows2 = cached
                     if before:
-                        rows = [r for r in rows if r["id"] < int(before)]
-                    self._send(rows[-limit:])
+                        rows2 = [r for r in rows2 if r["id"] < int(before)]
+                    self._send(rows2[-limit:])
+                    return True
+
+                try:
+                    msgs, quotes = call(_fetch(), 120)
+                except Exception:
+                    if _send_cached():
+                        return
+                    raise
+                if msgs is None:
+                    if _send_cached():
+                        return
+                    self._send([])
                     return
+                rows = [msg_row(m, orig) for m, orig in zip(msgs, quotes)]
                 if _chat_in_scope(client, cid):
                     store = mir.setdefault("msgs", {})
                     old = {r["id"]: r for r in (store.get(mkey) or [])}
