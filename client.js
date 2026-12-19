@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
     const LS_KEY = "dsh-tgview-state";
 
     /* 模块级 store：面板卸载重挂不丢；localStorage 存跨刷新的部分 */
-    const MEM = { folder: "all", chatId: null, scroll: {}, msgs: {}, topicMode: "h", listCollapsed: false, dlDir: "", recentDirs: [] };
+    const MEM = { folder: "all", chatId: null, scroll: {}, msgs: {}, topicMode: "h", listCollapsed: false, dlDir: "", recentDirs: [], urlCache: {} };
     try {
       const saved = JSON.parse(localStorage.getItem(LS_KEY) || "{}");
       if (saved.folder) MEM.folder = saved.folder;
@@ -58,6 +58,7 @@ window.__ModuleLoader__.load({
       cols: '<rect x="3" y="4" width="18" height="16" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M9 4v16" stroke="currentColor" stroke-width="2"/>',
       chevL: '<path d="M11 7l-5 5 5 5M18 7l-5 5 5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
       chevR: '<path d="M13 7l5 5-5 5M6 7l5 5-5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+      refresh: '<path d="M20 12a8 8 0 1 1-3-6.3M20 4v5h-5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
       external: '<rect x="4" y="10" width="10" height="10" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M10 4h10v10M20 4l-8 8" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
     };
     const ic = (name, size = 18, color = null) =>
@@ -680,16 +681,16 @@ window.__ModuleLoader__.load({
         });
       };
 
-      /** 打开会话：先显缓存（秒开），再后台拉新覆盖（stale-while-revalidate） */
+      /** 打开会话：缓存命中零网络；手动刷新或无缓存才走网络 */
       const loadMsgs = useCallback(
-        (id, before, topicId) => {
+        (id, before, topicId, force) => {
           const key = topicId ? id + ":" + topicId : id;
-          if (!before && MEM.msgs[key]) {
+          if (!before && MEM.msgs[key] && !force) {
             setMsgsState(MEM.msgs[key]);
             setLoading(false);
-          } else if (!before) {
-            setLoading(true);
+            return;
           }
+          if (!before) setLoading(true);
           const path =
             `/messages?id=${id}&limit=40` +
             (before ? `&before_id=${before}` : "") +
@@ -727,6 +728,13 @@ window.__ModuleLoader__.load({
         if (!chatId) return;
         loadMsgs(chatId, null, topic === "all" ? null : topic);
       }, [chatId, topic, loadMsgs]);
+
+      const refreshChat = () => {
+        if (!chatId) return;
+        const key = topic === "all" ? chatId : chatId + ":" + topic;
+        delete MEM.msgs[key];
+        loadMsgs(chatId, null, topic === "all" ? null : topic, true);
+      };
 
       /* 滚动位置恢复 / 保存 */
       useEffect(() => {
@@ -912,12 +920,25 @@ window.__ModuleLoader__.load({
         const cur = viewer.list[viewer.gi];
         if (!cur || mediaKind(cur) !== "image") return;
         let on = true;
-        getJson(`/media?chat=${viewChat}&id=${cur.id}`)
+        const cachedUrl = MEM.urlCache[cur.id];
+        if (cachedUrl) {
+          setViewer((v) =>
+            v && v.list === viewer.list && v.gi === viewer.gi
+              ? { ...v, url: cachedUrl, kind: "image", loading: false, msg: cur }
+              : v
+          );
+        } else {
+          setViewer((v) =>
+            v && v.list === viewer.list && v.gi === viewer.gi ? { ...v, loading: true, error: null } : v
+          );
+          getJson(`/media?chat=${viewChat}&id=${cur.id}`)
           .then((r) => {
+            const u = API + "/file?path=" + encodeURIComponent(r.path);
+            MEM.urlCache[cur.id] = u;
             if (on)
               setViewer((v) =>
                 v && v.list === viewer.list && v.gi === viewer.gi
-                  ? { ...v, url: API + "/file?path=" + encodeURIComponent(r.path), kind: "image", loading: false, msg: cur }
+                  ? { ...v, url: u, kind: "image", loading: false, msg: cur }
                   : v
               );
           })
@@ -927,6 +948,17 @@ window.__ModuleLoader__.load({
                 v && v.list === viewer.list && v.gi === viewer.gi ? { ...v, error: String(e), loading: false } : v
               );
           });
+        // 邻图预取：翻过去秒出
+        [viewer.gi + 1, viewer.gi - 1].forEach((i) => {
+          const n = viewer.list[i];
+          if (n && mediaKind(n) === "image" && !MEM.urlCache[n.id]) {
+            getJson(`/media?chat=${viewChat}&id=${n.id}`)
+              .then((r) => {
+                MEM.urlCache[n.id] = API + "/file?path=" + encodeURIComponent(r.path);
+              })
+              .catch(() => {});
+          }
+        });
         return () => {
           on = false;
         };
@@ -1043,6 +1075,11 @@ window.__ModuleLoader__.load({
                     h("div", { className: "sub" }, channel ? `${channel.participants ?? "?"} 位成员` : "")
                   ),
                   h("div", { className: "tgv-grow" }),
+                  h(
+                    "button",
+                    { className: "tgv-iconbtn", title: "刷新本频道消息", onClick: refreshChat },
+                    ic("refresh", 18)
+                  ),
                   h(
                     "button",
                     { className: "tgv-iconbtn", title: "下载管理", onClick: () => setShowDl(true), style: { position: "relative" } },
