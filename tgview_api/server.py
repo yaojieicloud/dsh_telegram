@@ -63,11 +63,13 @@ def _mirror_save(cid, obj):
         json.dump(obj, f, ensure_ascii=False)
 
 
-def _dir_bytes(d, suffix=None):
+def _dir_bytes(d, suffix=None, prefix=None):
     total, count = 0, 0
     try:
         for n in os.listdir(d):
             if suffix and not n.endswith(suffix):
+                continue
+            if prefix and not n.startswith(prefix):
                 continue
             p = os.path.join(d, n)
             if os.path.isfile(p):
@@ -78,14 +80,30 @@ def _dir_bytes(d, suffix=None):
     return total, count
 
 
+_MEDIA_EXTS = ("", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4")
+
+
+def _media_existing(cid, mid):
+    """telethon 落盘会自动补扩展名；按候选扩展名找已缓存的原图/原片。"""
+    base = os.path.join(CACHE, f"{cid}_{mid}")
+    for ext in _MEDIA_EXTS:
+        p = base + ext
+        if os.path.exists(p) and os.path.getsize(p) > 0:
+            return p
+    return None
+
+
 def _cache_stats():
     s, sc = _dir_bytes(STREAM_DIR, ".mp4")
-    t, tc = _dir_bytes(CACHE, ".jpg")
+    t, tc = _dir_bytes(CACHE, prefix="th_")
     a, ac = _dir_bytes(AVATARS)
-    m, mc = _dir_bytes(CACHE)
+    root_all, root_n = _dir_bytes(CACHE)
+    media_b = root_all - t
+    media_n = root_n - tc
     return {
         "streams": {"bytes": s, "count": sc},
         "thumbs": {"bytes": t, "count": tc},
+        "media": {"bytes": media_b, "count": media_n},
         "avatars": {"bytes": ac and a or 0, "count": ac},
         "mirror": {"bytes": _dir_bytes(MIRROR_DIR, ".json")[0], "count": _dir_bytes(MIRROR_DIR, ".json")[1]},
         "capBytes": CACHE_CAP_BYTES,
@@ -271,8 +289,7 @@ def _pf_job(cid):
                 media = getattr(m, "media", None)
                 mk = type(media).__name__ if media is not None else ""
                 if mk == "MessageMediaPhoto":
-                    p = os.path.join(CACHE, f"{cid}_{m.id}")
-                    if not (os.path.exists(p) and os.path.getsize(p) > 0):
+                    if not _media_existing(cid, m.id):
                         page_imgs.append(m.id)
             imgs += len(page_imgs)
             _pf_update(cid, msgs=total, imgs=imgs)
@@ -302,8 +319,7 @@ async def _worker_main():
         try:
             if kind == "pfimg":
                 cid, mid = t.get("chat"), t.get("mid")
-                p = os.path.join(CACHE, f"{cid}_{mid}")
-                if not (os.path.exists(p) and os.path.getsize(p) > 0):
+                if not _media_existing(cid, mid):
                     msg = await cl.get_messages(PeerChannel(cid), ids=mid)
                     await cl.download_media(msg, file=p)
                 st = _pf_state(cid) or {}
@@ -773,9 +789,8 @@ class Handler(BaseHTTPRequestHandler):
                 cid = int(q["chat"][0])
                 mid = int(q["id"][0])
                 os.makedirs(CACHE, exist_ok=True)
-                path = os.path.join(CACHE, f"{cid}_{mid}")
-                # 原图缓存优先：拉过一次落盘，之后零网络
-                if not (os.path.exists(path) and os.path.getsize(path) > 0):
+                path = _media_existing(cid, mid)
+                if not path:
                     msg = call(client.get_messages(PeerChannel(cid), ids=mid))
                     path = call(client.download_media(msg, file=path))
                 size = os.path.getsize(path)
