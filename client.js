@@ -174,6 +174,7 @@ window.__ModuleLoader__.load({
       .tgv-corner button:hover { background: rgba(0,0,0,.75); }
       .tgv-dlbtn { position: absolute; right: 8px; bottom: 8px; background: rgba(0, 0, 0, 0.55); color: #fff; border: none; border-radius: 8px; padding: 6px; cursor: pointer; display: inline-flex; align-items: center; z-index: 2; }
       .tgv-dlbtn:hover { background: rgba(0, 0, 0, 0.75); }
+      .tgv-local { position: absolute; left: 8px; bottom: 8px; background: #3f9e6e; color: #fff; border-radius: 8px; padding: 2px 8px; font-size: 11px; display: inline-flex; align-items: center; gap: 4px; z-index: 2; pointer-events: none; }
       .tgv-player video { width: 100%; max-height: 70vh; object-fit: contain; background: #000; border-radius: 8px; display: block; }
       .tgv-photo { border-radius: 8px; overflow: hidden; display: block; cursor: pointer; border: 1px solid var(--dsw-alias-border-l1, #22303c); width: 100%; }
       .tgv-photo img { display: block; width: 100%; height: auto; max-height: 70vh; object-fit: contain; background: var(--dsw-alias-bg-layer-2, #1a242e); }
@@ -320,6 +321,7 @@ window.__ModuleLoader__.load({
             },
           }),
           h("span", { className: "dur" }, fmtDur(m.media && m.media.duration)),
+          st === "done" ? h("span", { className: "tgv-local", title: "已下载，播放走本地缓存" }, ic("check", 12, "#fff"), "本地") : null,
           h("div", { className: "play" }, h("span", null, ic("play", 24, "#fff")))
         ),
         h(
@@ -377,7 +379,7 @@ window.__ModuleLoader__.load({
     };
 
     /** 相册组合气泡：grouped_id 相同的连续媒体消息拼一张网格（官方版式） */
-    const Album = ({ ms, chatId, onExpand, onDownload, srcOf, prevMsg }) => {
+    const Album = ({ ms, chatId, dl, onExpand, onDownload, srcOf, prevMsg }) => {
       const n = ms.length;
       const [playingId, setPlayingId] = useState(null);
       const sep =
@@ -415,6 +417,9 @@ window.__ModuleLoader__.load({
               }),
           isVid && !playing
             ? h("div", { className: "play" }, h("span", null, ic("play", 20, "#fff")))
+            : null,
+          isVid && !playing && dl[m.id] === "done"
+            ? h("span", { className: "tgv-local", title: "已下载，播放走本地缓存" }, ic("check", 12, "#fff"), "本地")
             : null,
           h(
             "button",
@@ -1066,7 +1071,7 @@ window.__ModuleLoader__.load({
                     buildItems(viewMsgs).map((it) =>
                       it.single
                         ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onPlayVlc, onThread, key: it.single.id })
-                        : h(Album, { ms: it.ms, chatId: viewChat, onExpand, onDownload, srcOf, prevMsg: it.prevMsg })
+                        : h(Album, { ms: it.ms, chatId: viewChat, dl, onExpand, onDownload, srcOf, prevMsg: it.prevMsg })
                     ),
                     !inThread && oldest
                       ? h("button", { className: "tgv-more", onClick: () => loadMsgs(chatId, oldest, topic === "all" ? null : topic), disabled: loading }, loading ? "加载中…" : "加载更早")
