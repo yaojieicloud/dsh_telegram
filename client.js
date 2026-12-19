@@ -681,13 +681,26 @@ window.__ModuleLoader__.load({
         });
       };
 
-      /** 打开会话：缓存命中零网络；手动刷新或无缓存才走网络 */
+      /** 打开会话：缓存秒显 + 后台静默增量补新；手动刷新或无缓存才全量拉 */
       const loadMsgs = useCallback(
         (id, before, topicId, force) => {
           const key = topicId ? id + ":" + topicId : id;
           if (!before && MEM.msgs[key] && !force) {
+            // 老缓存秒显；后台静默增量：只拉最新一页，合并不重复的 id（新的补上、旧的不动）
             setMsgsState(MEM.msgs[key]);
             setLoading(false);
+            getJson(`/messages?id=${id}&limit=40` + (topicId ? `&topic=${topicId}` : ""))
+              .then((rows) => {
+                setMsgsState((old) => {
+                  const have = new Set(old.map((r) => r.id));
+                  const added = rows.filter((r) => !have.has(r.id));
+                  if (!added.length) return old;
+                  const next = [...old, ...added].slice(-500);
+                  MEM.msgs[key] = next;
+                  return next;
+                });
+              })
+              .catch(() => {});
             return;
           }
           if (!before) setLoading(true);
