@@ -7,7 +7,7 @@
  *       面板切走再切回不丢状态；消息缓存做 stale-while-revalidate（先显缓存再后台刷新）。
  * 版式：TG 官方会话流；媒体气泡统一宽度（视频 320×420 带缩略图海报，图片 320×240 裁切），
  *       视频点击在气泡内联播放，右上角按钮弹出全屏播放。
- * 范围（P1，纯消费端）：分组/列表/未读/置顶/搜索、消息流、翻页、信息抽屉、查看器、下载。无输入框。
+ * 范围（P1，纯消费端）：分组/列表/未读/置顶/搜索、消息流、翻页、信息抽屉、查看器、下载、已读记录（本地水位+绿勾角标）。无输入框。
  */
 window.__ModuleLoader__.load({
   id: "@local/dsh-tgview",
@@ -22,24 +22,28 @@ window.__ModuleLoader__.load({
     const LS_KEY = "dsh-tgview-state";
     const DLG_CACHE_KEY = "tgv_dialogs_v1"; // 会话列表本地快照:面板秒开,后台 RPC 再覆盖
     const FOLD_CACHE_KEY = "tgv_folders_v1";
+    const READ_KEY = "dsh-tgview-read-v1"; // 已读水位本地存储(不同步 TG 服务器)
 
     /* 模块级 store：面板卸载重挂不丢；localStorage 存跨刷新的部分 */
-    const MEM = { folder: "all", chatId: null, scroll: {}, msgs: {}, topicMode: "h", listCollapsed: false, dlDir: "", recentDirs: [], urlCache: {}, linkCache: {} };
+    const MEM = { folder: "all", chatId: null, msgs: {}, topicMode: "h", listCollapsed: false, dlDir: "", recentDirs: [], urlCache: {}, linkCache: {}, read: {} };
     try {
       const saved = JSON.parse(localStorage.getItem(LS_KEY) || "{}");
       if (saved.folder) MEM.folder = saved.folder;
       if (saved.chatId) MEM.chatId = saved.chatId;
-      if (saved.scroll) MEM.scroll = saved.scroll;
       if (saved.topicMode) MEM.topicMode = saved.topicMode;
       if (saved.listCollapsed != null) MEM.listCollapsed = saved.listCollapsed;
       if (saved.dlDir) MEM.dlDir = saved.dlDir;
       if (Array.isArray(saved.recentDirs)) MEM.recentDirs = saved.recentDirs;
     } catch (e) {}
+    try {
+      const rd = JSON.parse(localStorage.getItem(READ_KEY) || "{}");
+      if (rd && typeof rd === "object") MEM.read = rd;
+    } catch (e) {}
     const persist = () => {
       try {
         localStorage.setItem(
           LS_KEY,
-          JSON.stringify({ folder: MEM.folder, chatId: MEM.chatId, scroll: MEM.scroll })
+          JSON.stringify({ folder: MEM.folder, chatId: MEM.chatId })
         );
       } catch (e) {}
     };
@@ -48,6 +52,24 @@ window.__ModuleLoader__.load({
       const ks = Object.keys(obj);
       if (ks.length <= max) return;
       for (let i = 0; i < ks.length - max; i++) delete obj[ks[i]];
+    };
+
+    /** 已读水位：key(chatId 或 chatId:topic) -> 该会话/话题里读过的最大消息 id。
+     *  只存本地 localStorage，不调 markRead RPC，手机端未读不受影响。 */
+    const readWmOf = (key) => (key != null ? MEM.read[key] || 0 : 0);
+    let _readSaveTimer = null;
+    const markRead = (key, id) => {
+      if (!(id > readWmOf(key))) return false;
+      MEM.read[key] = id;
+      trimCache(MEM.read, 200);
+      if (!_readSaveTimer)
+        _readSaveTimer = setTimeout(() => {
+          _readSaveTimer = null;
+          try {
+            localStorage.setItem(READ_KEY, JSON.stringify(MEM.read));
+          } catch (e) {}
+        }, 800);
+      return true;
     };
 
     const ICONS = {
@@ -183,6 +205,7 @@ window.__ModuleLoader__.load({
       .tgv-sep { flex: none; align-self: center; background: var(--dsw-alias-bg-layer-1, rgba(0, 0, 0, 0.35)); border-radius: 10px; padding: 2px 10px; font-size: 11px; color: var(--dsw-alias-label-secondary, #cfdae6); }
       .tgv-msg { flex: none; width: 100%; background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #1b2735); border-radius: 12px; padding: 8px 10px 6px; }
       .tgv-meta { display: flex; justify-content: flex-end; gap: 6px; align-items: center; color: var(--dsw-alias-label-secondary, #708499); font-size: 11px; margin-top: 4px; }
+      .tgv-read { display: inline-flex; align-items: center; color: #64b04e; }
       .tgv-cap { margin-top: 4px; white-space: pre-wrap; word-break: break-word; }
       .tgv-quote { margin-bottom: 6px; border-left: 2px solid var(--dsw-alias-brand-primary, #6c7bff); background: var(--dsw-alias-bg-layer-2, rgba(108, 123, 255, 0.08)); border-radius: 6px; padding: 8px 10px; color: var(--dsw-alias-label-secondary, #b9c4d6); font-size: 13px; }
       /* 媒体框:撑满气泡宽度,高度随视口自适应 */
@@ -441,7 +464,7 @@ window.__ModuleLoader__.load({
     };
 
     /** 相册组合气泡：grouped_id 相同的连续媒体消息拼一张网格（官方版式） */
-    const Album = ({ ms, chatId, dl, onExpand, onDownload, srcOf, prevMsg, onThread }) => {
+    const Album = ({ ms, chatId, dl, onExpand, onDownload, srcOf, prevMsg, onThread, wm }) => {
       const n = ms.length;
       const [playingId, setPlayingId] = useState(null);
       const sep =
@@ -456,6 +479,7 @@ window.__ModuleLoader__.load({
           {
             className: "cell",
             key: m.id,
+            "data-mid": m.id,
             onClick: () => {
               if (isVid) setPlayingId((p) => (p === m.id ? null : m.id));
               else {
@@ -517,6 +541,7 @@ window.__ModuleLoader__.load({
         h(
           "div",
           { className: "tgv-meta", key: "m" },
+          wm && last.id <= wm ? h("span", { className: "tgv-read", title: "已读" }, ic("check", 11)) : null,
           h("span", null, fmtListTime(last.date))
         )
       );
@@ -642,7 +667,7 @@ window.__ModuleLoader__.load({
       }));
     };
 
-    const MsgBlock = ({ m, prev, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc, onThread, inThread, onExpandIn, onDownloadIn }) => {
+    const MsgBlock = ({ m, prev, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc, onThread, inThread, onExpandIn, onDownloadIn, wm }) => {
       const sep = !prev || new Date(prev.date).toDateString() !== new Date(m.date).toDateString();
       const kind = mediaKind(m);
       const inner = [];
@@ -680,6 +705,7 @@ window.__ModuleLoader__.load({
         h(
           "div",
           { className: "tgv-meta", key: "meta" },
+          wm && m.id <= wm ? h("span", { className: "tgv-read", title: "已读" }, ic("check", 11)) : null,
           m.views ? h("span", null, m.views + " 次查看") : null,
           h("span", null, fmtListTime(m.date))
         )
@@ -700,7 +726,7 @@ window.__ModuleLoader__.load({
         React.Fragment,
         { key: m.id },
         sep ? h("div", { className: "tgv-sep" }, fmtSep(m.date)) : null,
-        h("div", { className: "tgv-msg" }, inner)
+        h("div", { className: "tgv-msg", "data-mid": m.id }, inner)
       );
     };
 
@@ -834,13 +860,23 @@ window.__ModuleLoader__.load({
       const activeKeyRef = useRef(null); // loadMsgs 最近一次发起请求的数据 key,用于丢弃过期异步回调
       const hasMoreRef = useRef(true); // 还有更旧的历史可拉(滚到顶部触发)
       const loadingOlderRef = useRef(false); // 向上无限滚防重入
+      const coversDoneRef = useRef({}); // key -> true:该会话/话题的"补拉到已读位置"已完成或无需补
       const [scrollPos, setScrollPos] = useState({ up: false, down: false }); // 回顶/回底按钮可见性
+      const [readVer, setReadVer] = useState(0); // 已读水位变化后 bump 触发角标重渲染(节流,不逐条刷)
+      const readBumpRef = useRef(0);
+      const notifyRead = useCallback(() => {
+        if (readBumpRef.current) return;
+        readBumpRef.current = setTimeout(() => {
+          readBumpRef.current = 0;
+          setReadVer((v) => v + 1);
+        }, 500);
+      }, []);
 
       const persist = useCallback(() => {
         try {
           localStorage.setItem(
             LS_KEY,
-              JSON.stringify({ folder, chatId, scroll: MEM.scroll, topicMode: MEM.topicMode, listCollapsed: MEM.listCollapsed, dlDir: MEM.dlDir, recentDirs: MEM.recentDirs })
+              JSON.stringify({ folder, chatId, topicMode: MEM.topicMode, listCollapsed: MEM.listCollapsed, dlDir: MEM.dlDir, recentDirs: MEM.recentDirs })
           );
         } catch (e) {}
       }, [folder, chatId]);
@@ -897,6 +933,30 @@ window.__ModuleLoader__.load({
         });
       };
 
+      /** 最后已读的消息比已装首屏还旧时,逐页向前补拉旧历史(最多 6 页),让恢复定位能找到它 */
+      const ensureCoversWm = useCallback(async (key, list) => {
+        const wm = readWmOf(key);
+        if (!wm || !list || !list.length || wm >= list[0].id) return list;
+        const parts = String(key).split(":");
+        const tp = parts[1] ? `&topic=${parts[1]}` : "";
+        let cur = list;
+        for (let i = 0; i < 6; i++) {
+          if (!cur.length || wm >= cur[0].id || cur.length < 100) break;
+          let older = null;
+          try {
+            older = await getJson(`/messages?id=${parts[0]}&limit=100&quotes=0&before_id=${cur[0].id}` + tp);
+          } catch (e) {
+            break;
+          }
+          if (!older || !older.length) break;
+          const have = new Set(cur.map((r) => r.id));
+          const added = older.filter((r) => !have.has(r.id));
+          if (!added.length) break;
+          cur = [...added, ...cur];
+        }
+        return cur;
+      }, []);
+
       /** 打开会话：缓存秒显 + 后台静默增量补新；手动刷新或无缓存才全量拉 */
       const loadMsgs = useCallback(
         (id, topicId, force) => {
@@ -904,12 +964,32 @@ window.__ModuleLoader__.load({
           activeKeyRef.current = key;
           hasMoreRef.current = true;
           loadingOlderRef.current = false;
+          coversDoneRef.current[key] = false; // 本次装载的补拉状态重置,防上次会话的旧标记让恢复定位抢跑
           const topicParam = topicId ? `&topic=${topicId}` : "";
           if (!force && MEM.msgs[key]) {
-            // 缓存秒显;后台增量补最新一页;更早的历史靠向上滚动懒加载
+            // 缓存秒显;已读位置没被首屏覆盖时后台补旧历史;再增量补最新一页;更早的靠向上滚动懒加载
             setMsgsState(MEM.msgs[key]);
             msgsKeyRef.current = key;
             setLoading(false);
+            const cached = MEM.msgs[key];
+            if (readWmOf(key) && cached.length && readWmOf(key) < cached[0].id) {
+              ensureCoversWm(key, cached).then((list) => {
+                coversDoneRef.current[key] = true;
+                if (activeKeyRef.current !== key) return;
+                // 基于当前缓存合并(增量补新可能已先写入),防用旧列表覆盖;
+                // 无新增也回传新数组,让"恢复定位"effect 再跑一轮(消息已删时兜底去底部)
+                setMsgsState((old) => {
+                  const have = new Set(old.map((r) => r.id));
+                  const added = list.filter((r) => !have.has(r.id));
+                  if (!added.length) return [...old];
+                  const next = [...old, ...added].sort((a, b) => a.id - b.id);
+                  MEM.msgs[key] = next.slice(-10000);
+                  return next;
+                });
+              });
+            } else {
+              coversDoneRef.current[key] = true;
+            }
             getJson(`/messages?id=${id}&limit=40&quotes=0` + topicParam)
               .then((rows) => {
                 if (activeKeyRef.current !== key) {
@@ -931,17 +1011,20 @@ window.__ModuleLoader__.load({
               .catch(() => {});
             return;
           }
-          // 无缓存:只拉最新 100 条(官方同款节奏),更早的滚到顶部再拉
+          // 无缓存:只拉最新 100 条(官方同款节奏);已读位置更旧就先补拉几页;更早的滚到顶部再拉
           setMsgsState([]);
           setLoading(true);
           getJson(`/messages?id=${id}&limit=100&quotes=0` + topicParam)
-            .then((rows) => {
+            .then(async (rows) => {
               if (activeKeyRef.current !== key) return;
-              const list = rows || [];
+              let list = rows || [];
+              list = await ensureCoversWm(key, list);
+              coversDoneRef.current[key] = true;
+              if (activeKeyRef.current !== key) return;
               setMsgsState(list);
               MEM.msgs[key] = list.slice(-10000);
               msgsKeyRef.current = key;
-              hasMoreRef.current = list.length >= 100;
+              hasMoreRef.current = (rows || []).length >= 100;
               setLoading(false);
             })
             .catch((e) => {
@@ -951,7 +1034,7 @@ window.__ModuleLoader__.load({
               }
             });
         },
-        []
+        [ensureCoversWm]
       );
 
       useEffect(() => {
@@ -1009,19 +1092,29 @@ window.__ModuleLoader__.load({
         loadMsgs(chatId, topic === "all" ? null : topic, true);
       };
 
-      /* 滚动位置恢复 / 保存 */
+      /* 滚动恢复:定位到"最后已读"那条消息(频道/话题分开记,官方同款行为);无水位或消息已删则去底部 */
       useEffect(() => {
         if (!chatId || !msgs.length) return;
         const key = topic === "all" ? chatId : chatId + ":" + topic;
         if (msgsKeyRef.current !== key) return; // msgs 不是当前会话/话题的数据,不恢复
-        if (restoredFor.current !== chatId) {
-          restoredFor.current = chatId;
-          const saved = MEM.scroll[chatId];
-          requestAnimationFrame(() => {
-            if (msgsRef.current)
-              msgsRef.current.scrollTop = saved != null ? saved : msgsRef.current.scrollHeight;
-          });
-        }
+        if (restoredFor.current === key) return;
+        const wm = readWmOf(key);
+        const cur = MEM.msgs[key] || [];
+        // 水位比已装首屏旧且补拉还没完:等下一轮 msgs 更新再定位
+        if (wm && cur.length && wm < cur[0].id && !coversDoneRef.current[key]) return;
+        restoredFor.current = key;
+        requestAnimationFrame(() => {
+          const el = msgsRef.current;
+          if (!el) return;
+          const node = wm ? el.querySelector('[data-mid="' + wm + '"]') : null;
+          if (node) {
+            const r = node.getBoundingClientRect();
+            const cr = el.getBoundingClientRect();
+            el.scrollTop = Math.max(0, el.scrollTop + r.top - cr.top - 8);
+          } else {
+            el.scrollTop = el.scrollHeight;
+          }
+        });
       }, [msgs, chatId, topic]);
       /** 向上无限滚:接近顶部时拉上一块 100 条,插入后补偿 scrollTop 保持视觉位置不动 */
       const loadOlder = () => {
@@ -1071,7 +1164,6 @@ window.__ModuleLoader__.load({
         if (!chatId || !msgsRef.current) return;
         const el = msgsRef.current;
         if (thread != null) return; // 评论线程的 scrollTop 不写进主列表滚动位置
-        MEM.scroll[chatId] = el.scrollTop;
         const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 120;
         const nearTop = el.scrollTop < 160;
         const up = !nearTop;
@@ -1332,6 +1424,32 @@ window.__ModuleLoader__.load({
       const inThread = thread != null;
       const viewMsgs = inThread ? threadRows : msgs;
       const viewChat = inThread ? threadChat : chatId;
+      // 已读视图 key:频道=chatId,话题=chatId:topic;评论线程暂不做已读记录
+      const viewKey = inThread ? null : topic === "all" ? chatId : chatId + ":" + topic;
+      const wmNow = viewKey != null ? readWmOf(viewKey) : 0;
+
+      /** 滚进视口自动标已读:只推进本地水位,不同步 TG 服务器;节流 bump 让绿勾角标跟上 */
+      useEffect(() => {
+        const el = msgsRef.current;
+        if (!el || inThread || viewKey == null || !viewMsgs.length) return;
+        const io = new IntersectionObserver(
+          (entries) => {
+            let changed = false;
+            for (const en of entries) {
+              if (!en.isIntersecting) continue;
+              const mid = Number(en.target.getAttribute("data-mid"));
+              if (mid && markRead(viewKey, mid)) {
+                changed = true;
+                io.unobserve(en.target);
+              }
+            }
+            if (changed) notifyRead();
+          },
+          { root: el, threshold: 0.15 }
+        );
+        el.querySelectorAll("[data-mid]").forEach((n) => io.observe(n));
+        return () => io.disconnect();
+      }, [viewMsgs, viewKey, inThread, readVer]);
 
       // 查看器组内翻页：当前图加载原图（缓存优先）
       useEffect(() => {
@@ -1647,8 +1765,8 @@ window.__ModuleLoader__.load({
                       : null,
                     buildItems(viewMsgs).map((it) =>
                       it.single
-                        ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onPlayVlc, onThread, inThread, onExpandIn, onDownloadIn, key: it.single.id })
-                        : h(Album, { ms: it.ms, chatId: viewChat, dl, onExpand, onDownload, srcOf, prevMsg: it.prevMsg, onThread, key: it.ms[0].id })
+                        ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onPlayVlc, onThread, inThread, onExpandIn, onDownloadIn, wm: wmNow, key: it.single.id })
+                        : h(Album, { ms: it.ms, chatId: viewChat, dl, onExpand, onDownload, srcOf, prevMsg: it.prevMsg, onThread, wm: wmNow, key: it.ms[0].id })
                     )
                   )
                 : h("div", { className: "tgv-empty" }, "左侧选一个频道/会话"),
