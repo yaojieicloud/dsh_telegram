@@ -9,6 +9,8 @@
  */
 import { spawn } from "node:child_process";
 import { createConnection } from "node:net";
+import { openSync, closeSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 
 const DEFAULT_CONFIG = {
   port: 35999,
@@ -36,17 +38,32 @@ function portOpen(port, host = "127.0.0.1", timeout = 800) {
 function ensureServer(config) {
   return portOpen(config.port).then((open) => {
     if (open) return "already running";
+    // 日志落盘到缓存目录，别再 ignore——服务出问题时得有线索可查
+    let out = "ignore";
+    try {
+      mkdirSync(config.cacheDir, { recursive: true });
+      out = openSync(join(config.cacheDir, "server-auto.log"), "a");
+    } catch {
+      /* 打不开日志就维持 ignore，别挡启动 */
+    }
     const child = spawn(
       config.pythonPath,
       [config.serverPath],
       {
         detached: true,
-        stdio: "ignore",
+        stdio: ["ignore", out, out],
         windowsHide: true,
         env: { ...process.env, TGVIEW_CACHE: config.cacheDir },
       }
     );
     child.unref();
+    if (out !== "ignore") {
+      try {
+        closeSync(out);
+      } catch {
+        /* 子进程已持有副本 */
+      }
+    }
     return "spawned";
   });
 }
@@ -61,8 +78,18 @@ export function apply(ctx, config = {}) {
       if (!alive) return;
       ctx.logger?.info?.(`tgview bridge ${r} on 127.0.0.1:${cfg.port}`);
     });
+    // 看门：服务崩了/被杀了 60s 内自动拉起，不用等插件重载
+    const t = setInterval(() => {
+      ensureServer(cfg)
+        .then((r) => {
+          if (alive && r === "spawned")
+            ctx.logger?.info?.(`tgview bridge respawned on 127.0.0.1:${cfg.port}`);
+        })
+        .catch(() => {});
+    }, 60000);
     return () => {
       alive = false;
+      clearInterval(t);
     };
   });
   // 暴露给 client 侧查询（可选）

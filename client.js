@@ -20,9 +20,11 @@ window.__ModuleLoader__.load({
     const SIDEBAR_ID = "dsh-tgview";
     const DEFAULT_DL = "C:\\Users\\Yaojie\\Downloads";
     const LS_KEY = "dsh-tgview-state";
+    const DLG_CACHE_KEY = "tgv_dialogs_v1"; // 会话列表本地快照:面板秒开,后台 RPC 再覆盖
+    const FOLD_CACHE_KEY = "tgv_folders_v1";
 
     /* 模块级 store：面板卸载重挂不丢；localStorage 存跨刷新的部分 */
-    const MEM = { folder: "all", chatId: null, scroll: {}, msgs: {}, topicMode: "h", listCollapsed: false, dlDir: "", recentDirs: [], urlCache: {} };
+    const MEM = { folder: "all", chatId: null, scroll: {}, msgs: {}, topicMode: "h", listCollapsed: false, dlDir: "", recentDirs: [], urlCache: {}, linkCache: {} };
     try {
       const saved = JSON.parse(localStorage.getItem(LS_KEY) || "{}");
       if (saved.folder) MEM.folder = saved.folder;
@@ -41,6 +43,12 @@ window.__ModuleLoader__.load({
         );
       } catch (e) {}
     };
+    /** 内存缓存封顶:超出上限时删插入序最早的键(JS object 保持插入序) */
+    const trimCache = (obj, max) => {
+      const ks = Object.keys(obj);
+      if (ks.length <= max) return;
+      for (let i = 0; i < ks.length - max; i++) delete obj[ks[i]];
+    };
 
     const ICONS = {
       chat: '<path d="M4 5h16v11H9l-5 4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
@@ -58,9 +66,12 @@ window.__ModuleLoader__.load({
       cols: '<rect x="3" y="4" width="18" height="16" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M9 4v16" stroke="currentColor" stroke-width="2"/>',
       chevL: '<path d="M11 7l-5 5 5 5M18 7l-5 5 5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
       chevR: '<path d="M13 7l5 5-5 5M6 7l5 5-5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+      chevUp: '<path d="M6 14l6-6 6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+      chevDown: '<path d="M6 10l6 6 6-6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
       refresh: '<path d="M20 12a8 8 0 1 1-3-6.3M20 4v5h-5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
       settings: '<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
       external: '<rect x="4" y="10" width="10" height="10" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M10 4h10v10M20 4l-8 8" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+      close: '<path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
     };
     const ic = (name, size = 18, color = null) =>
       h("span", {
@@ -76,7 +87,7 @@ window.__ModuleLoader__.load({
       .tgv-root * { box-sizing: border-box; }
       .tgv-root.tgv-collapsed { grid-template-columns: 64px 0 1fr; }
       .tgv-root.tgv-collapsed .tgv-list { display: none; }
-      /* display:none 会把 list 移出 grid 流，会话区得显式占回第三轨 */
+      /* display:none 会把 list 移出 grid 流,会话区得显式占回第三轨 */
       .tgv-root.tgv-collapsed .tgv-view { grid-column: 3; }
       .tgv-list { position: relative; }
       .tgv-edge { position: absolute; top: 0; bottom: 0; right: 0; width: 22px; display: flex; align-items: center; justify-content: center; cursor: pointer; color: var(--dsw-alias-label-secondary, #708499); z-index: 3; background: transparent; border: none; }
@@ -100,11 +111,12 @@ window.__ModuleLoader__.load({
       .tgv-dlrow1 { display: flex; align-items: center; gap: 8px; }
       .tgv-dlname { font-size: 13px; color: var(--dsw-alias-label-primary, #f5f5f5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
       .tgv-dlpct { font-size: 11px; color: var(--dsw-alias-label-secondary, #708499); flex: none; }
-      .tgv-dlpill { flex: none; font-size: 11px; border-radius: 999px; padding: 2px 8px; color: #fff; }
-      .tgv-dlpill.q { background: var(--dsw-alias-bg-layer-2, #202b36); color: var(--dsw-alias-label-secondary, #708499); }
-      .tgv-dlpill.d { background: var(--dsw-alias-brand-primary, #2aabee); }
-      .tgv-dlpill.ok { background: #3f9e6e; }
-      .tgv-dlpill.err { background: #f05353; }
+      /* 状态胶囊:语义色固定,任何主题下都可读,不吃主题 bg/brand(你主题的品牌色偏白会白底白字) */
+      .tgv-dlpill { flex: none; font-size: 11px; border-radius: 999px; padding: 2px 8px; }
+      .tgv-dlpill.q { background: rgba(125, 139, 157, 0.28); color: #c6d2df; }
+      .tgv-dlpill.d { background: #2aabee; color: #fff; }
+      .tgv-dlpill.ok { background: #3f9e6e; color: #fff; }
+      .tgv-dlpill.err { background: #f05353; color: #fff; }
       .tgv-dlmeta { font-size: 12px; color: var(--dsw-alias-label-secondary, #708499); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .tgv-dlbar { height: 5px; border-radius: 3px; background: var(--dsw-alias-bg-layer-2, #202b36); overflow: hidden; margin-top: 8px; }
       .tgv-dlfill { height: 100%; background: var(--dsw-alias-brand-primary, #2aabee); transition: width .3s; }
@@ -139,13 +151,20 @@ window.__ModuleLoader__.load({
       .tgv-ava { width: 54px; height: 54px; border-radius: 8px; flex: none; display: flex; align-items: center; justify-content: center; font-size: 18px; font-weight: 600; color: #fff; position: relative; overflow: hidden; }
       .tgv-ava img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
       .tgv-ava-round { border-radius: 50%; }
-      .tgv-cbar { margin-top: 6px; color: var(--dsw-alias-brand-primary, #2aabee); cursor: pointer; display: flex; gap: 6px; align-items: center; font-size: 13px; }
-      /* 相册：瀑布流列布局，按原始比例完整显示（竖图竖放、横图横放） */
+      .tgv-cbar { margin: 8px -10px -6px; padding: 10px 12px; color: var(--dsw-alias-brand-primary, #2aabee); cursor: pointer; display: flex; gap: 8px; align-items: center; font-size: 13px; border-top: 1px solid var(--dsw-alias-border-l1, #1b2735); border-radius: 0 0 11px 11px; user-select: none; }
+      .tgv-cbar:hover { background: var(--dsw-alias-bg-layer-2, #1c2733); }
+      .tgv-cbar .grow { flex: 1; }
+      .tgv-cbar .arr { display: inline-flex; color: var(--dsw-alias-label-secondary, #708499); }
+      .tgv-lp { margin-top: 8px; border: 1px solid var(--dsw-alias-border-l1, #1b2735); border-left: 3px solid #e05a63; border-radius: 8px; padding: 8px 10px; background: var(--dsw-alias-bg-layer-1, #141d27); }
+      .tgv-lp-hd { font-size: 12px; color: var(--dsw-alias-label-secondary, #708499); margin-bottom: 4px; }
+      .tgv-lp-tx { font-size: 13px; white-space: pre-wrap; word-break: break-word; margin-bottom: 6px; max-height: 150px; overflow: hidden; }
+      .tgv-lp-load { color: var(--dsw-alias-label-secondary, #708499); font-size: 12px; }
+      /* 相册:瀑布流列布局,按原始比例完整显示(竖图竖放、横图横放) */
       .tgv-album { column-gap: 2px; border-radius: 8px; }
       .tgv-album .cell { break-inside: avoid; margin-bottom: 2px; position: relative; overflow: hidden; cursor: pointer; background: var(--dsw-alias-bg-layer-2, #1a242e); border-radius: 4px; }
       .tgv-album .cell img { width: 100%; height: auto; display: block; }
       .tgv-album .cell .play { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; }
-      .tgv-album .cell .play span { width: 40px; height: 40px; border-radius: 50%; background: var(--dsw-alias-bg-overlay, rgba(0,0,0,.45)); display: flex; align-items: center; justify-content: center; color: #fff; }
+      .tgv-album .cell .play span { width: 40px; height: 40px; border-radius: 50%; background: rgba(0, 0, 0, 0.45); display: flex; align-items: center; justify-content: center; color: #fff; }
       .tgv-chat .mid { flex: 1; min-width: 0; }
       .tgv-chat .row1 { display: flex; align-items: baseline; gap: 6px; }
       .tgv-chat .nm { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
@@ -161,21 +180,22 @@ window.__ModuleLoader__.load({
       .tgv-iconbtn { width: 34px; height: 34px; border-radius: 8px; display: flex; align-items: center; justify-content: center; cursor: pointer; color: var(--dsw-alias-label-secondary, #708499); border: none; background: none; }
       .tgv-iconbtn:hover { background: var(--dsw-alias-bg-layer-1, #141d27); color: var(--dsw-alias-label-primary, #f5f5f5); }
       .tgv-msgs { flex: 1; overflow-y: auto; min-height: 0; padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; }
-      .tgv-sep { flex: none; align-self: center; background: var(--dsw-alias-bg-layer-1, rgba(0,0,0,.35)); border-radius: 10px; padding: 2px 10px; font-size: 11px; color: var(--dsw-alias-label-secondary, #cfdae6); }
+      .tgv-sep { flex: none; align-self: center; background: var(--dsw-alias-bg-layer-1, rgba(0, 0, 0, 0.35)); border-radius: 10px; padding: 2px 10px; font-size: 11px; color: var(--dsw-alias-label-secondary, #cfdae6); }
       .tgv-msg { flex: none; width: 100%; background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #1b2735); border-radius: 12px; padding: 8px 10px 6px; }
       .tgv-meta { display: flex; justify-content: flex-end; gap: 6px; align-items: center; color: var(--dsw-alias-label-secondary, #708499); font-size: 11px; margin-top: 4px; }
       .tgv-cap { margin-top: 4px; white-space: pre-wrap; word-break: break-word; }
-      .tgv-quote { margin-bottom: 6px; border-left: 2px solid var(--dsw-alias-brand-primary, #6c7bff); background: var(--dsw-alias-bg-layer-2, rgba(108,123,255,.08)); border-radius: 6px; padding: 8px 10px; color: var(--dsw-alias-label-secondary, #b9c4d6); font-size: 13px; }
-      /* 媒体框：撑满气泡宽度，高度随视口自适应 */
+      .tgv-quote { margin-bottom: 6px; border-left: 2px solid var(--dsw-alias-brand-primary, #6c7bff); background: var(--dsw-alias-bg-layer-2, rgba(108, 123, 255, 0.08)); border-radius: 6px; padding: 8px 10px; color: var(--dsw-alias-label-secondary, #b9c4d6); font-size: 13px; }
+      /* 媒体框:撑满气泡宽度,高度随视口自适应 */
       .tgv-media { width: 100%; position: relative; }
       .tgv-vcard { position: relative; width: 100%; aspect-ratio: 9/16; max-height: 70vh; border-radius: 8px; overflow: hidden; cursor: pointer; background: #000; border: 1px solid var(--dsw-alias-border-l1, #22303c); }
       .tgv-vcard img { width: 100%; height: 100%; object-fit: contain; display: block; }
-      .tgv-vcard .dur { position: absolute; top: 8px; left: 8px; background: var(--dsw-alias-bg-overlay, rgba(0,0,0,.65)); border-radius: 10px; padding: 1px 8px; font-size: 12px; }
+      .tgv-vcard .dur { position: absolute; top: 8px; left: 8px; background: rgba(0, 0, 0, 0.65); border-radius: 10px; padding: 1px 8px; font-size: 12px; }
+      .tgv-dur { position: absolute; top: 6px; left: 6px; background: rgba(0, 0, 0, 0.65); border-radius: 10px; padding: 1px 8px; font-size: 12px; color: #fff; z-index: 2; pointer-events: none; }
       .tgv-vcard .play { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
-      .tgv-vcard .play span { width: 54px; height: 54px; border-radius: 50%; background: var(--dsw-alias-bg-overlay, rgba(0,0,0,.45)); display: flex; align-items: center; justify-content: center; color: #fff; }
+      .tgv-vcard .play span { width: 54px; height: 54px; border-radius: 50%; background: rgba(0, 0, 0, 0.45); display: flex; align-items: center; justify-content: center; color: #fff; }
       .tgv-corner { position: absolute; top: 8px; right: 8px; display: flex; gap: 6px; z-index: 2; }
-      .tgv-corner button { background: var(--dsw-alias-bg-overlay, rgba(0,0,0,.55)); border: none; border-radius: 8px; padding: 6px; cursor: pointer; color: #fff; display: inline-flex; }
-      .tgv-corner button:hover { background: rgba(0,0,0,.75); }
+      .tgv-corner button { background: rgba(0, 0, 0, 0.55); border: none; border-radius: 8px; padding: 6px; cursor: pointer; color: #fff; display: inline-flex; }
+      .tgv-corner button:hover { background: rgba(0, 0, 0, 0.75); }
       .tgv-dlbtn { position: absolute; right: 8px; bottom: 8px; background: rgba(0, 0, 0, 0.55); color: #fff; border: none; border-radius: 8px; padding: 6px; cursor: pointer; display: inline-flex; align-items: center; z-index: 2; }
       .tgv-dlbtn:hover { background: rgba(0, 0, 0, 0.75); }
       .tgv-local { position: absolute; left: 8px; bottom: 8px; background: #3f9e6e; color: #fff; border-radius: 8px; padding: 2px 8px; font-size: 11px; display: inline-flex; align-items: center; gap: 4px; z-index: 2; pointer-events: none; }
@@ -184,11 +204,14 @@ window.__ModuleLoader__.load({
       .tgv-photo img { display: block; width: 100%; height: auto; max-height: 70vh; object-fit: contain; background: var(--dsw-alias-bg-layer-2, #1a242e); }
       .tgv-photo .ph { width: 100%; height: 40vh; display: flex; align-items: center; justify-content: center; color: var(--dsw-alias-label-secondary, #708499); }
       .tgv-file { display: flex; gap: 10px; align-items: center; background: var(--dsw-alias-bg-layer-2, #17212b); border: 1px solid var(--dsw-alias-border-l1, #22303c); border-radius: 8px; padding: 10px 12px; cursor: pointer; width: 100%; }
-      .tgv-file .fi { width: 42px; height: 42px; border-radius: 50%; background: var(--dsw-alias-brand-primary, #2aabee); display: flex; align-items: center; justify-content: center; color: #fff; flex: none; }
+      .tgv-file .fi { width: 42px; height: 42px; border-radius: 50%; background: #2aabee; display: flex; align-items: center; justify-content: center; color: #fff; flex: none; }
       .tgv-more { flex: none; align-self: center; background: var(--dsw-alias-bg-layer-1, #17212b); color: var(--dsw-alias-brand-primary, #2aabee); border: 1px solid var(--dsw-alias-border-l1, #22303c); border-radius: 8px; padding: 6px 16px; cursor: pointer; }
       .tgv-notice { text-align: center; color: var(--dsw-alias-label-secondary, #708499); font-size: 12px; padding: 10px; flex: none; }
       .tgv-body { flex: 1; display: flex; min-height: 0; min-width: 0; }
-      .tgv-right { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+      .tgv-right { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+      .tgv-sbtns { position: absolute; right: 20px; bottom: 24px; display: flex; flex-direction: column; gap: 8px; z-index: 5; }
+      .tgv-sbtn { width: 38px; height: 38px; border-radius: 50%; border: 1px solid var(--dsw-alias-border-l1, #22303c); background: var(--dsw-alias-bg-layer-1, #17212b); color: var(--dsw-alias-label-secondary, #708499); cursor: pointer; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); }
+      .tgv-sbtn:hover { color: var(--dsw-alias-label-primary, #f5f5f5); background: var(--dsw-alias-bg-layer-2, #202b36); }
       .tgv-vtopics { width: 180px; flex: none; border-right: 1px solid var(--dsw-alias-border-l1, #101921); overflow-y: auto; padding: 8px 6px; display: flex; flex-direction: column; gap: 2px; }
       .tgv-vtopic { flex: none; padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 13px; line-height: 18px; color: var(--dsw-alias-label-secondary, #708499); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; border-left: 2px solid transparent; }
       .tgv-vtopic:hover { background: var(--dsw-alias-bg-layer-1, #141d27); }
@@ -204,14 +227,24 @@ window.__ModuleLoader__.load({
       .tgv-drawer .nm { text-align: center; font-weight: 600; }
       .tgv-kv { display: flex; justify-content: space-between; color: var(--dsw-alias-label-secondary, #708499); font-size: 13px; border-bottom: 1px solid var(--dsw-alias-border-l1, #101921); padding: 8px 0; }
       .tgv-kv b { color: var(--dsw-alias-label-primary, #f5f5f5); font-weight: 500; }
-      .tgv-modal { position: fixed; inset: 0; background: var(--dsw-alias-bg-overlay, rgba(0,0,0,.85)); z-index: 50; display: flex; align-items: center; justify-content: center; }
-      .tgv-modal .inner { max-width: 90vw; max-height: 90vh; display: flex; flex-direction: column; gap: 8px; align-items: center; }
-      .tgv-modal img, .tgv-modal video { max-width: 90vw; max-height: 82vh; border-radius: 8px; }
+      /* 查看器遮罩:固定深色半透明——浮在任意主题上都成立,也不吃会解析成灰板的 bg-overlay */
+      .tgv-modal { position: fixed; inset: 0; background: rgba(8, 11, 16, 0.92); z-index: 50; display: flex; align-items: center; justify-content: center; }
+      .tgv-modal .inner { max-width: 92vw; max-height: 92vh; display: flex; flex-direction: column; gap: 10px; align-items: center; }
+      .tgv-modal img, .tgv-modal video { max-width: 92vw; max-height: 84vh; border-radius: 10px; box-shadow: 0 14px 44px rgba(0, 0, 0, 0.55); }
       .tgv-modal audio { width: min(560px, 80vw); }
-      .tgv-modal .bar { display: flex; gap: 10px; align-items: center; color: var(--dsw-alias-label-secondary, #cfdae6); }
+      .tgv-modal .bar { display: flex; gap: 10px; align-items: center; color: #cfdae6; }
+      .tgv-modal .stage { position: relative; display: flex; align-items: center; justify-content: center; }
+      /* X 默认隐藏,鼠标移到媒体右上角的感应区才浮现——不挡画面,也避开窗口控制键 */
+      .tgv-modal .xhover { position: absolute; top: 0; right: 0; padding: 10px; display: flex; justify-content: flex-end; align-items: flex-start; }
+      .tgv-modal .xclose { width: 34px; height: 34px; border-radius: 50%; border: none; background: rgba(0, 0, 0, 0.55); color: #fff; cursor: pointer; display: flex; align-items: center; justify-content: center; opacity: 0; pointer-events: none; transition: opacity 0.15s ease; }
+      .tgv-modal .xhover:hover .xclose { opacity: 1; pointer-events: auto; }
+      .tgv-modal .xclose:hover { background: rgba(0, 0, 0, 0.75); }
       .tgv-toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); background: var(--dsw-alias-bg-layer-2, #222e3a); border: 1px solid var(--dsw-alias-border-l1, #101921); color: var(--dsw-alias-label-primary, #f5f5f5); padding: 9px 16px; border-radius: 8px; z-index: 60; }
       .tgv-empty { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--dsw-alias-label-secondary, #708499); }
       .tgv-err { color: var(--dsw-alias-state-error-primary, #f05353); padding: 12px; }
+      /* 加载转圈:圆环 + 旋转动画,颜色跟随主题语义灰 */
+      .tgv-spin { flex: none; width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--dsw-alias-label-secondary, #708499); border-top-color: transparent; display: inline-block; animation: tgv-spin-rot 0.8s linear infinite; }
+      @keyframes tgv-spin-rot { to { transform: rotate(360deg); } }
     `;
 
     const getJson = async (path) => {
@@ -284,6 +317,8 @@ window.__ModuleLoader__.load({
         if (mime.startsWith("image/")) return "image";
         return "file";
       }
+      // 链接预览（"评论区观看"类评论多为 t.me 链接）：不渲染文件卡，链接文字已可点
+      if (k === "MessageMediaWebPage") return null;
       return "file";
     };
 
@@ -406,7 +441,7 @@ window.__ModuleLoader__.load({
     };
 
     /** 相册组合气泡：grouped_id 相同的连续媒体消息拼一张网格（官方版式） */
-    const Album = ({ ms, chatId, dl, onExpand, onDownload, srcOf, prevMsg }) => {
+    const Album = ({ ms, chatId, dl, onExpand, onDownload, srcOf, prevMsg, onThread }) => {
       const n = ms.length;
       const [playingId, setPlayingId] = useState(null);
       const sep =
@@ -448,6 +483,9 @@ window.__ModuleLoader__.load({
           isVid && !playing
             ? h("div", { className: "play" }, h("span", null, ic("play", 20, "#fff")))
             : null,
+          isVid && !playing && m.media && m.media.duration
+            ? h("span", { className: "tgv-dur" }, fmtDur(m.media.duration))
+            : null,
           isVid && !playing && dl[m.id] === "done"
             ? h("span", { className: "tgv-local", title: "已下载，播放走本地缓存" }, ic("check", 12, "#fff"), "本地")
             : null,
@@ -459,7 +497,7 @@ window.__ModuleLoader__.load({
                   title: "下载",
                   onClick: (e) => {
                     e.stopPropagation();
-                    onDownload(m);
+                    if (dl[m.id] !== "busy") onDownload(m);
                   },
                 },
                 ic("download", 14, "#fff")
@@ -474,7 +512,7 @@ window.__ModuleLoader__.load({
           ms.map(cell)
         ),
       ];
-      if (cap) inner.push(h("div", { className: "tgv-cap", key: "c" }, linkify(cap)));
+      if (cap) inner.push(h("div", { className: "tgv-cap", key: "cap" }, linkify(cap)));
       inner.push(
         h(
           "div",
@@ -482,11 +520,103 @@ window.__ModuleLoader__.load({
           h("span", null, fmtListTime(last.date))
         )
       );
+      // 评论入口挂在组内带评论数的那条上（官方版式也是整组显示）
+      const withComments = ms.find((m) => m.comments > 0);
+      if (withComments && onThread)
+        inner.push(
+          h(
+            "div",
+            { className: "tgv-cbar", key: "cb", onClick: () => onThread(withComments) },
+            ic("chat", 15),
+            h("span", null, withComments.comments + " 条评论"),
+            h("span", { className: "grow" }),
+            h("span", { className: "arr" }, ic("chevR", 14))
+          )
+        );
       return h(
         React.Fragment,
         { key: ms[0].id },
         sep ? h("div", { className: "tgv-sep" }, fmtSep(ms[0].date)) : null,
         h("div", { className: "tgv-msg" }, inner)
+      );
+    };
+
+    /** t.me 帖子链接内联展开（网页版 INSTANT VIEW 对应物）：拉目标帖子渲染文字/图片/视频，可播可下载 */
+    const LinkPost = ({ url, onExpandIn, onDownloadIn }) => {
+      const [data, setData] = useState(MEM.linkCache[url] || null);
+      const [failed, setFailed] = useState(false);
+      useEffect(() => {
+        if (MEM.linkCache[url]) {
+          setData(MEM.linkCache[url]);
+          return;
+        }
+        let on = true;
+        getJson("/linkpost?url=" + encodeURIComponent(url))
+          .then((d) => {
+            if (on && d && d.rows) {
+              MEM.linkCache[url] = d;
+              trimCache(MEM.linkCache, 50);
+              setData(d);
+            }
+          })
+          .catch(() => {
+            if (on) setFailed(true);
+          });
+        return () => {
+          on = false;
+        };
+      }, [url]);
+      if (failed || (data && !data.rows.length)) return null;
+      if (!data) return h("div", { className: "tgv-lp tgv-lp-load" }, "加载完整版…");
+      const cid = data.chat.id;
+      const mediaRows = data.rows.filter((x) => mediaKind(x) === "image" || mediaKind(x) === "video");
+      const imgs = data.rows.filter((x) => mediaKind(x) === "image");
+      const texts = data.rows.map((r) => r.text).filter(Boolean).join("\n");
+      return h(
+        "div",
+        { className: "tgv-lp", key: url },
+        h("div", { className: "tgv-lp-hd" }, "Telegram · " + data.chat.title),
+        texts ? h("div", { className: "tgv-lp-tx" }, linkify(texts.slice(0, 400))) : null,
+        mediaRows.length
+          ? h(
+              "div",
+              { className: "tgv-album", style: { columnCount: imgs.length >= 6 ? 3 : 2 } },
+              mediaRows.map((r) => {
+                const k = mediaKind(r);
+                if (k === "video")
+                  return h(
+                    "div",
+                    { className: "cell", key: r.id },
+                    h("video", {
+                      src: API + "/stream?chat=" + cid + "&id=" + r.id,
+                      controls: true,
+                      preload: "none",
+                      style: { width: "100%", display: "block", background: "#000" },
+                    }),
+                    r.media && r.media.duration
+                      ? h("span", { className: "tgv-dur" }, fmtDur(r.media.duration))
+                      : null,
+                    h(
+                      "button",
+                      { className: "tgv-dlbtn", title: "下载", onClick: () => onDownloadIn(cid, r) },
+                      ic("download", 14, "#fff")
+                    )
+                  );
+                return h(
+                  "div",
+                  { className: "cell", key: r.id, onClick: () => onExpandIn(cid, r, imgs, imgs.indexOf(r)) },
+                  h("img", {
+                    src: API + "/thumbimg?chat=" + cid + "&id=" + r.id,
+                    loading: "lazy",
+                    alt: "",
+                    onError: (e) => {
+                      e.target.style.display = "none";
+                    },
+                  })
+                );
+              })
+            )
+          : null
       );
     };
 
@@ -512,7 +642,7 @@ window.__ModuleLoader__.load({
       }));
     };
 
-    const MsgBlock = ({ m, prev, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc, onThread }) => {
+    const MsgBlock = ({ m, prev, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc, onThread, inThread, onExpandIn, onDownloadIn }) => {
       const sep = !prev || new Date(prev.date).toDateString() !== new Date(m.date).toDateString();
       const kind = mediaKind(m);
       const inner = [];
@@ -520,16 +650,32 @@ window.__ModuleLoader__.load({
       if (kind === "video") inner.push(h(VideoCard, { m, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc, key: "v" }));
       else if (kind === "image") inner.push(h(PhotoCard, { m, chatId, onPlay: onExpand, key: "p" }));
       else if (kind === "file") inner.push(h(FileCard, { m, dl, onDownload, key: "f" }));
-      if (m.text) inner.push(h("div", { className: "tgv-cap", key: "t" }, linkify(m.text)));
-      if (m.comments > 0 && onThread)
+      else if (kind === "audio")
         inner.push(
           h(
             "div",
-            { className: "tgv-cbar", key: "c", onClick: () => onThread(m) },
-            ic("chat", 14),
-            h("span", null, m.comments + " 条评论")
+            { className: "tgv-file", key: "a", onClick: () => onExpand(m) },
+            h("div", { className: "fi" }, ic("play", 18, "#fff")),
+            h(
+              "div",
+              null,
+              h("div", null, (m.media && m.media.name) || "语音"),
+              h(
+                "div",
+                { style: { color: "var(--dsw-alias-label-secondary, #708499)", fontSize: 12 } },
+                fmtSize(m.media && m.media.size) + " · 点击播放"
+              )
+            )
           )
         );
+      if (m.text) inner.push(h("div", { className: "tgv-cap", key: "t" }, linkify(m.text)));
+      // 评论里的 t.me 帖子链接 → 内联展开目标帖子（网页版 INSTANT VIEW 对应物）
+      if (inThread) {
+        const u =
+          (m.media && m.media.url && /t\.me\/(?:c\/)?[A-Za-z][\w]+\/\d+/.test(m.media.url) && m.media.url) ||
+          ((m.text || "").match(/https?:\/\/t\.me\/(?:c\/)?[A-Za-z][\w]+\/\d+/) || [])[0];
+        if (u) inner.push(h(LinkPost, { url: u, onExpandIn, onDownloadIn, key: "lp" }));
+      }
       inner.push(
         h(
           "div",
@@ -538,6 +684,18 @@ window.__ModuleLoader__.load({
           h("span", null, fmtListTime(m.date))
         )
       );
+      // 评论入口：气泡底部整行可点（官方版式），上分隔线 + 右侧箭头
+      if (m.comments > 0 && onThread)
+        inner.push(
+          h(
+            "div",
+            { className: "tgv-cbar", key: "c", onClick: () => onThread(m) },
+            ic("chat", 15),
+            h("span", null, m.comments + " 条评论"),
+            h("span", { className: "grow" }),
+            h("span", { className: "arr" }, ic("chevR", 14))
+          )
+        );
       return h(
         React.Fragment,
         { key: m.id },
@@ -595,8 +753,21 @@ window.__ModuleLoader__.load({
 
     /* ---------------- 主页面 ---------------- */
     const Page = () => {
-      const [folders, setFolders] = useState([]);
-      const [dialogs, setDialogs] = useState([]);
+      const [folders, setFolders] = useState(() => {
+        try {
+          return JSON.parse(localStorage.getItem(FOLD_CACHE_KEY) || "[]");
+        } catch (e) {
+          return [];
+        }
+      });
+      const [dialogs, setDialogs] = useState(() => {
+        try {
+          return JSON.parse(localStorage.getItem(DLG_CACHE_KEY) || "[]");
+        } catch (e) {
+          return [];
+        }
+      });
+      const [listLoading, setListLoading] = useState(true);
       const [folder, setFolderState] = useState(MEM.folder);
       const [search, setSearch] = useState("");
       const [chatId, setChatIdState] = useState(MEM.chatId);
@@ -659,6 +830,11 @@ window.__ModuleLoader__.load({
       const toastTimer = useRef(null);
       const msgsRef = useRef(null);
       const restoredFor = useRef(null);
+      const msgsKeyRef = useRef(null); // 当前 msgs 里装载的数据 key(chatId 或 chatId:topic)
+      const activeKeyRef = useRef(null); // loadMsgs 最近一次发起请求的数据 key,用于丢弃过期异步回调
+      const hasMoreRef = useRef(true); // 还有更旧的历史可拉(滚到顶部触发)
+      const loadingOlderRef = useRef(false); // 向上无限滚防重入
+      const [scrollPos, setScrollPos] = useState({ up: false, down: false }); // 回顶/回底按钮可见性
 
       const persist = useCallback(() => {
         try {
@@ -682,8 +858,23 @@ window.__ModuleLoader__.load({
       }, []);
 
       useEffect(() => {
-        getJson("/filters").then(setFolders).catch(() => {});
-        getJson("/dialogs?limit=300").then(setDialogs).catch((e) => setErr(String(e)));
+        getJson("/filters")
+          .then((fs) => {
+            setFolders(fs);
+            try {
+              localStorage.setItem(FOLD_CACHE_KEY, JSON.stringify(fs));
+            } catch (e) {}
+          })
+          .catch(() => {});
+        getJson("/dialogs?limit=300")
+          .then((ds) => {
+            setDialogs(ds);
+            try {
+              localStorage.setItem(DLG_CACHE_KEY, JSON.stringify(ds));
+            } catch (e) {}
+          })
+          .catch((e) => setErr(String(e)))
+          .finally(() => setListLoading(false));
       }, []);
 
       const chat = useMemo(() => dialogs.find((d) => d.id === chatId) || null, [dialogs, chatId]);
@@ -708,19 +899,31 @@ window.__ModuleLoader__.load({
 
       /** 打开会话：缓存秒显 + 后台静默增量补新；手动刷新或无缓存才全量拉 */
       const loadMsgs = useCallback(
-        (id, before, topicId, force) => {
+        (id, topicId, force) => {
           const key = topicId ? id + ":" + topicId : id;
-          if (!before && MEM.msgs[key] && !force) {
-            // 老缓存秒显；后台静默增量：只拉最新一页，合并不重复的 id（新的补上、旧的不动）
+          activeKeyRef.current = key;
+          hasMoreRef.current = true;
+          loadingOlderRef.current = false;
+          const topicParam = topicId ? `&topic=${topicId}` : "";
+          if (!force && MEM.msgs[key]) {
+            // 缓存秒显;后台增量补最新一页;更早的历史靠向上滚动懒加载
             setMsgsState(MEM.msgs[key]);
+            msgsKeyRef.current = key;
             setLoading(false);
-            getJson(`/messages?id=${id}&limit=40` + (topicId ? `&topic=${topicId}` : ""))
+            getJson(`/messages?id=${id}&limit=40&quotes=0` + topicParam)
               .then((rows) => {
+                if (activeKeyRef.current !== key) {
+                  const cache = MEM.msgs[key] || [];
+                  const have = new Set(cache.map((r) => r.id));
+                  const added = rows.filter((r) => !have.has(r.id));
+                  if (added.length) MEM.msgs[key] = [...cache, ...added].slice(-10000);
+                  return;
+                }
                 setMsgsState((old) => {
                   const have = new Set(old.map((r) => r.id));
                   const added = rows.filter((r) => !have.has(r.id));
                   if (!added.length) return old;
-                  const next = [...old, ...added].slice(-500);
+                  const next = [...old, ...added].slice(-10000);
                   MEM.msgs[key] = next;
                   return next;
                 });
@@ -728,23 +931,25 @@ window.__ModuleLoader__.load({
               .catch(() => {});
             return;
           }
-          if (!before) setLoading(true);
-          const path =
-            `/messages?id=${id}&limit=40` +
-            (before ? `&before_id=${before}` : "") +
-            (topicId ? `&topic=${topicId}` : "");
-          getJson(path)
+          // 无缓存:只拉最新 100 条(官方同款节奏),更早的滚到顶部再拉
+          setMsgsState([]);
+          setLoading(true);
+          getJson(`/messages?id=${id}&limit=100&quotes=0` + topicParam)
             .then((rows) => {
-              setMsgsState((old) => {
-                let next;
-                if (before) next = [...rows, ...old];
-                else next = rows;
-                if (key != null) MEM.msgs[key] = next;
-                return next;
-              });
+              if (activeKeyRef.current !== key) return;
+              const list = rows || [];
+              setMsgsState(list);
+              MEM.msgs[key] = list.slice(-10000);
+              msgsKeyRef.current = key;
+              hasMoreRef.current = list.length >= 100;
+              setLoading(false);
             })
-            .catch((e) => setErr(String(e)))
-            .finally(() => setLoading(false));
+            .catch((e) => {
+              if (activeKeyRef.current === key) {
+                setErr(String(e));
+                setLoading(false);
+              }
+            });
         },
         []
       );
@@ -756,27 +961,59 @@ window.__ModuleLoader__.load({
           setTopics([]);
           setTopicState("all");
           restoredFor.current = null;
+          msgsKeyRef.current = null;
+          activeKeyRef.current = null;
+          hasMoreRef.current = true;
+          loadingOlderRef.current = false;
+          setScrollPos({ up: false, down: false });
           return;
         }
-        getJson(`/topics?id=${chatId}`).then(setTopics).catch(() => setTopics([]));
-        getJson(`/channel?id=${chatId}`).then(setChannel).catch(() => setChannel(null));
+        // 切会话:话题/频道信息/滚动恢复状态复位,防止旧频道数据带进新频道
+        setTopicState("all");
+        setTopics([]);
+        setChannel(null);
+        restoredFor.current = null;
+        msgsKeyRef.current = null;
+        hasMoreRef.current = true;
+        loadingOlderRef.current = false;
+        setScrollPos({ up: false, down: false });
+        let on = true;
+        getJson(`/topics?id=${chatId}`)
+          .then((ts) => {
+            if (on) setTopics(ts);
+          })
+          .catch(() => {
+            if (on) setTopics([]);
+          });
+        getJson(`/channel?id=${chatId}`)
+          .then((ch) => {
+            if (on) setChannel(ch);
+          })
+          .catch(() => {
+            if (on) setChannel(null);
+          });
+        return () => {
+          on = false;
+        };
       }, [chatId]);
 
       useEffect(() => {
         if (!chatId) return;
-        loadMsgs(chatId, null, topic === "all" ? null : topic);
+        loadMsgs(chatId, topic === "all" ? null : topic);
       }, [chatId, topic, loadMsgs]);
 
       const refreshChat = () => {
         if (!chatId) return;
         const key = topic === "all" ? chatId : chatId + ":" + topic;
         delete MEM.msgs[key];
-        loadMsgs(chatId, null, topic === "all" ? null : topic, true);
+        loadMsgs(chatId, topic === "all" ? null : topic, true);
       };
 
       /* 滚动位置恢复 / 保存 */
       useEffect(() => {
         if (!chatId || !msgs.length) return;
+        const key = topic === "all" ? chatId : chatId + ":" + topic;
+        if (msgsKeyRef.current !== key) return; // msgs 不是当前会话/话题的数据,不恢复
         if (restoredFor.current !== chatId) {
           restoredFor.current = chatId;
           const saved = MEM.scroll[chatId];
@@ -785,10 +1022,62 @@ window.__ModuleLoader__.load({
               msgsRef.current.scrollTop = saved != null ? saved : msgsRef.current.scrollHeight;
           });
         }
-      }, [msgs, chatId]);
+      }, [msgs, chatId, topic]);
+      /** 向上无限滚:接近顶部时拉上一块 100 条,插入后补偿 scrollTop 保持视觉位置不动 */
+      const loadOlder = () => {
+        const el = msgsRef.current;
+        if (!el || !msgs.length || thread != null || !chatId) return;
+        if (!hasMoreRef.current || loadingOlderRef.current) return;
+        const topicId = topic === "all" ? null : topic;
+        const key = topicId ? chatId + ":" + topicId : chatId;
+        if (activeKeyRef.current !== key) return;
+        const oldestId = msgs[0].id;
+        loadingOlderRef.current = true;
+        const oldTop = el.scrollTop;
+        const oldH = el.scrollHeight;
+        getJson(
+          `/messages?id=${chatId}&limit=100&quotes=0&before_id=${oldestId}` +
+            (topicId ? `&topic=${topicId}` : "")
+        )
+          .then((rows) => {
+            loadingOlderRef.current = false;
+            if (activeKeyRef.current !== key) return;
+            if (!rows || !rows.length) {
+              hasMoreRef.current = false;
+              return;
+            }
+            setMsgsState((old) => {
+              const have = new Set(old.map((r) => r.id));
+              const added = rows.filter((r) => !have.has(r.id));
+              if (!added.length) return old;
+              const next = [...added, ...old];
+              MEM.msgs[key] = next.slice(-10000);
+              return next;
+            });
+            // 顶部插入内容会把视口往下推,补回差值让当前看的内容不动
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() => {
+                if (msgsRef.current)
+                  msgsRef.current.scrollTop = msgsRef.current.scrollHeight - oldH + oldTop;
+              })
+            );
+            if (rows.length < 100) hasMoreRef.current = false;
+          })
+          .catch(() => {
+            loadingOlderRef.current = false;
+          });
+      };
       const onScroll = () => {
         if (!chatId || !msgsRef.current) return;
-        MEM.scroll[chatId] = msgsRef.current.scrollTop;
+        const el = msgsRef.current;
+        if (thread != null) return; // 评论线程的 scrollTop 不写进主列表滚动位置
+        MEM.scroll[chatId] = el.scrollTop;
+        const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 120;
+        const nearTop = el.scrollTop < 160;
+        const up = !nearTop;
+        const down = !nearBottom;
+        setScrollPos((s) => (s.up === up && s.down === down ? s : { up, down }));
+        if (nearTop) loadOlder();
       };
 
       useEffect(() => {
@@ -798,12 +1087,19 @@ window.__ModuleLoader__.load({
           return;
         }
         setThreadRows([]);
+        setErr(null);
+        setLoading(true);
         getJson(`/thread?id=${thread.chatId}&mid=${thread.mid}`)
           .then((r) => {
             setThreadChat(r.chat);
             setThreadRows(r.rows);
           })
-          .catch((e) => setErr("评论线程：" + e));
+          .catch((e) => setErr("评论线程：" + e))
+          .finally(() => setLoading(false));
+      }, [thread]);
+      // 进评论线程时消息容器回顶部
+      useEffect(() => {
+        if (thread && msgsRef.current) msgsRef.current.scrollTop = 0;
       }, [thread]);
 
       const onThread = (m) => setThread({ chatId, mid: m.id });
@@ -838,12 +1134,14 @@ window.__ModuleLoader__.load({
       const openChat = (id) => {
         setChatId(id);
         setDrawer(false);
+        setThread(null); // 切会话时清掉评论线程,视图不旧线程残留
+        setErr(null);
         setDialogs((old) => old.map((d) => (d.id === id ? { ...d, unread: 0 } : d)));
       };
 
-      const onDownload = (m) => {
-        if (!chatId) return;
-        postJson("/download", { chat: chatId, id: m.id, out: dlDir })
+      const onDownloadIn = (cid, m) => {
+        if (!cid) return;
+        postJson("/download", { chat: cid, id: m.id, out: dlDir })
           .then((r) => {
             refreshDownloads();
             const t = r && r.task;
@@ -851,6 +1149,7 @@ window.__ModuleLoader__.load({
           })
           .catch((e) => showToast("下载失败：" + e));
       };
+      const onDownload = (m) => onDownloadIn(chatId, m);
 
       const saveDir = () => {
         const v = dlDir.trim();
@@ -864,12 +1163,20 @@ window.__ModuleLoader__.load({
       };
 
       const playLocal = (t) => {
-        const kind = /\.(mp4|mkv|webm|mov|m4v)$/i.test(t.name)
+        const url = API + "/file?path=" + encodeURIComponent(t.path);
+        const kind = /\.(mp4|mkv|webm|mov|m4v|avi|flv|wmv|ogv|3gp)$/i.test(t.name)
           ? "video"
-          : /\.(jpg|jpeg|png|webp|gif)$/i.test(t.name)
-            ? "image"
-            : "video";
-        setViewer({ url: API + "/file?path=" + encodeURIComponent(t.path), kind, msg: null });
+          : /\.(mp3|wav|ogg|oga|flac|aac|m4a|opus|wma)$/i.test(t.name)
+            ? "audio"
+            : /\.(jpg|jpeg|png|webp|gif)$/i.test(t.name)
+              ? "image"
+              : null;
+        if (!kind) {
+          // 非媒体文件(pdf/zip 等)不进查看器,避免坏 <video>
+          showToast("本地文件,请用 VLC 打开");
+          return;
+        }
+        setViewer({ url, kind, msg: null });
       };
 
       const retryTask = (t) => {
@@ -878,9 +1185,10 @@ window.__ModuleLoader__.load({
           .catch((e) => showToast("重试失败：" + e));
       };
 
-      const onPlayVlc = (m) => {
-        if (!chatId) return;
-        postJson("/play", { chat: chatId, id: m.id })
+      const onPlayVlc = (m, cid) => {
+        const c = cid ?? chatId; // 跨频道查看器打开的媒体用消息自带的 cid
+        if (!c) return;
+        postJson("/play", { chat: c, id: m.id })
           .then(() => showToast("已交给 VLC"))
           .catch((e) => showToast("VLC 播放失败：" + e));
       };
@@ -1000,6 +1308,27 @@ window.__ModuleLoader__.load({
         });
       };
 
+      /** 链接展开卡里的媒体：跨频道查看/下载（viewer 带 cid） */
+      const onExpandIn = (cid, m, list, gi) => {
+        const kind = mediaKind(m);
+        const glist = list && list.length ? list : [m];
+        if (kind === "image") {
+          setViewer({ list: glist, gi: gi != null ? gi : 0, loading: true, msg: m, cid });
+          return;
+        }
+        const local = localBy[cid + ":" + m.id];
+        if (local) {
+          setViewer({ url: API + "/file?path=" + encodeURIComponent(local), kind, msg: m, cid });
+          return;
+        }
+        setViewer({
+          url: API + "/stream?chat=" + cid + "&id=" + m.id,
+          kind: kind === "audio" ? "audio" : "video",
+          msg: m,
+          cid,
+        });
+      };
+
       const inThread = thread != null;
       const viewMsgs = inThread ? threadRows : msgs;
       const viewChat = inThread ? threadChat : chatId;
@@ -1010,7 +1339,8 @@ window.__ModuleLoader__.load({
         const cur = viewer.list[viewer.gi];
         if (!cur || mediaKind(cur) !== "image") return;
         let on = true;
-        const cachedUrl = MEM.urlCache[cur.id];
+        const vkey = (viewer.cid || viewChat) + ":"; // 消息 id 按频道独立编号,缓存键必须带频道
+        const cachedUrl = MEM.urlCache[vkey + cur.id];
         if (cachedUrl) {
           setViewer((v) =>
             v && v.list === viewer.list && v.gi === viewer.gi
@@ -1021,10 +1351,11 @@ window.__ModuleLoader__.load({
           setViewer((v) =>
             v && v.list === viewer.list && v.gi === viewer.gi ? { ...v, loading: true, error: null } : v
           );
-          getJson(`/media?chat=${viewChat}&id=${cur.id}`)
+          getJson(`/media?chat=${viewer.cid || viewChat}&id=${cur.id}`)
           .then((r) => {
             const u = API + "/file?path=" + encodeURIComponent(r.path);
-            MEM.urlCache[cur.id] = u;
+            MEM.urlCache[vkey + cur.id] = u;
+            trimCache(MEM.urlCache, 200);
             if (on)
               setViewer((v) =>
                 v && v.list === viewer.list && v.gi === viewer.gi
@@ -1042,10 +1373,11 @@ window.__ModuleLoader__.load({
         // 邻图预取：翻过去秒出
         [viewer.gi + 1, viewer.gi - 1].forEach((i) => {
           const n = viewer.list[i];
-          if (n && mediaKind(n) === "image" && !MEM.urlCache[n.id]) {
-            getJson(`/media?chat=${viewChat}&id=${n.id}`)
+          if (n && mediaKind(n) === "image" && !MEM.urlCache[vkey + n.id]) {
+            getJson(`/media?chat=${viewer.cid || viewChat}&id=${n.id}`)
               .then((r) => {
-                MEM.urlCache[n.id] = API + "/file?path=" + encodeURIComponent(r.path);
+                MEM.urlCache[vkey + n.id] = API + "/file?path=" + encodeURIComponent(r.path);
+                trimCache(MEM.urlCache, 200);
               })
               .catch(() => {});
           }
@@ -1053,22 +1385,26 @@ window.__ModuleLoader__.load({
         return () => {
           on = false;
         };
-      }, [viewer && viewer.list, viewer && viewer.gi, viewChat]);
+      }, [viewer && viewer.list, viewer && viewer.gi, viewer && viewer.cid, viewChat]);
 
-      // 键盘：左右翻图、Esc 关
+      // 键盘：左右翻图、Esc 关（单图/单视频查看器也要能 Esc）
       useEffect(() => {
-        if (!viewer || !viewer.list || viewer.list.length < 2) return;
+        if (!viewer) return;
         const onKey = (e) => {
+          if (e.key === "Escape") {
+            setViewer(null);
+            return;
+          }
+          if (!viewer.list || viewer.list.length < 2) return;
           if (e.key === "ArrowLeft")
             setViewer((v) => (v && v.gi > 0 ? { ...v, gi: v.gi - 1, loading: true, error: null } : v));
           if (e.key === "ArrowRight")
             setViewer((v) => (v && v.gi < v.list.length - 1 ? { ...v, gi: v.gi + 1, loading: true, error: null } : v));
-          if (e.key === "Escape") setViewer(null);
         };
         window.addEventListener("keydown", onKey);
         return () => window.removeEventListener("keydown", onKey);
       }, [viewer && viewer.list, viewer && viewer.gi]);
-      const oldest = msgs.length ? msgs[0].id : null;
+
 
       return h(
         "div",
@@ -1105,6 +1441,17 @@ window.__ModuleLoader__.load({
           h(
             "div",
             { className: "tgv-chats" },
+            listLoading && !dialogs.length
+              ? h(
+                  "div",
+                  {
+                    className: "tgv-dlempty",
+                    style: { display: "flex", gap: 8, alignItems: "center", justifyContent: "center" },
+                  },
+                  h("span", { className: "tgv-spin" }),
+                  "加载中…"
+                )
+              : null,
             filtered.map((d) =>
               h(
                 "div",
@@ -1232,7 +1579,18 @@ window.__ModuleLoader__.load({
                     ic(listCollapsed ? "chevR" : "chevL", 18)
                   )
                 ),
-          err ? h("div", { className: "tgv-err" }, err) : null,
+          err
+            ? h(
+                "div",
+                { className: "tgv-err" },
+                h("span", null, err),
+                h(
+                  "button",
+                  { className: "tgv-dlact", style: { marginLeft: 10 }, onClick: () => setErr(null) },
+                  "关闭"
+                )
+              )
+            : null,
           h(
             "div",
             { className: "tgv-body" },
@@ -1279,18 +1637,52 @@ window.__ModuleLoader__.load({
                 ? h(
                     "div",
                     { className: "tgv-msgs", ref: msgsRef, onScroll },
-                    loading && !viewMsgs.length ? h("div", { className: "tgv-empty" }, "加载中…") : null,
+                    loading && !viewMsgs.length
+                      ? h(
+                          "div",
+                          { className: "tgv-empty", style: { gap: 8 } },
+                          h("span", { className: "tgv-spin" }),
+                          "加载中…"
+                        )
+                      : null,
                     buildItems(viewMsgs).map((it) =>
                       it.single
-                        ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onPlayVlc, onThread, key: it.single.id })
-                        : h(Album, { ms: it.ms, chatId: viewChat, dl, onExpand, onDownload, srcOf, prevMsg: it.prevMsg })
-                    ),
-                    !inThread && oldest
-                      ? h("button", { className: "tgv-more", onClick: () => loadMsgs(chatId, oldest, topic === "all" ? null : topic), disabled: loading }, loading ? "加载中…" : "加载更早")
-                      : null
+                        ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onPlayVlc, onThread, inThread, onExpandIn, onDownloadIn, key: it.single.id })
+                        : h(Album, { ms: it.ms, chatId: viewChat, dl, onExpand, onDownload, srcOf, prevMsg: it.prevMsg, onThread, key: it.ms[0].id })
+                    )
                   )
                 : h("div", { className: "tgv-empty" }, "左侧选一个频道/会话"),
-              chat && !inThread ? h("div", { className: "tgv-notice" }, "此群组不允许发送消息。") : null
+              chat && !inThread ? h("div", { className: "tgv-notice" }, "此群组不允许发送消息。") : null,
+              !inThread && msgs.length && (scrollPos.up || scrollPos.down)
+                ? h(
+                    "div",
+                    { className: "tgv-sbtns" },
+                    scrollPos.up
+                      ? h(
+                          "button",
+                          {
+                            className: "tgv-sbtn",
+                            title: "回到顶部",
+                            onClick: () => msgsRef.current && msgsRef.current.scrollTo({ top: 0, behavior: "smooth" }),
+                          },
+                          ic("chevUp", 18)
+                        )
+                      : null,
+                    scrollPos.down
+                      ? h(
+                          "button",
+                          {
+                            className: "tgv-sbtn",
+                            title: "回到底部",
+                            onClick: () =>
+                              msgsRef.current &&
+                              msgsRef.current.scrollTo({ top: msgsRef.current.scrollHeight, behavior: "smooth" }),
+                          },
+                          ic("chevDown", 18)
+                        )
+                      : null
+                  )
+                : null
             )
           ),
           drawer && chat
@@ -1313,15 +1705,28 @@ window.__ModuleLoader__.load({
               h(
                 "div",
                 { className: "inner", onClick: (e) => e.stopPropagation() },
-                viewer.error
-                  ? h("div", { className: "tgv-err" }, viewer.error)
-                  : viewer.loading
-                    ? h("div", { className: "tgv-empty" }, "拉取媒体中…")
-                    : viewer.kind === "video"
-                      ? h("video", { src: viewer.url, controls: true, autoPlay: true, preload: "auto" })
-                      : viewer.kind === "audio"
-                        ? h("audio", { src: viewer.url, controls: true, autoPlay: true })
-                        : h("img", { src: viewer.url }),
+                h(
+                  "div",
+                  { className: "stage" },
+                  viewer.error
+                    ? h("div", { className: "tgv-err" }, viewer.error)
+                    : viewer.loading
+                      ? h("div", { className: "tgv-empty" }, "拉取媒体中…")
+                      : viewer.kind === "video"
+                        ? h("video", { src: viewer.url, controls: true, autoPlay: true, preload: "auto" })
+                        : viewer.kind === "audio"
+                          ? h("audio", { src: viewer.url, controls: true, autoPlay: true })
+                          : h("img", { src: viewer.url }),
+                  h(
+                    "div",
+                    { className: "xhover" },
+                    h(
+                      "button",
+                      { className: "xclose", title: "关闭（Esc）", onClick: () => setViewer(null) },
+                      ic("close", 18)
+                    )
+                  )
+                ),
                 h(
                   "div",
                   { className: "bar" },
@@ -1348,7 +1753,7 @@ window.__ModuleLoader__.load({
                       )
                     : null,
                   viewer.msg
-                    ? h("button", { className: "tgv-more", onClick: () => onPlayVlc(viewer.msg) }, "VLC")
+                    ? h("button", { className: "tgv-more", onClick: () => onPlayVlc(viewer.msg, viewer.cid) }, "VLC")
                     : null,
                   h("button", { className: "tgv-more", onClick: () => setViewer(null) }, "关闭")
                 )
