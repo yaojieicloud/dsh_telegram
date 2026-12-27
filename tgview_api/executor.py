@@ -603,14 +603,15 @@ class Journal:
                     "heads": prog.get("heads") or {},
                     "scan_at": prog.get("scan_at") or {},
                     "topics_done_ids": prog.get("topics_done_ids") or [],
-                    "pages": run.get("pages", 0),
-                    "msgs_seen": run.get("seen", 0),
-                    "imgs": run.get("imgs", 0),
-                    "vids": run.get("vids", 0),
-                    "texts": run.get("texts", 0),
-                    "skipped": run.get("skipped", 0),
-                    "errors": run.get("errors", 0),
-                    "hb": run.get("hb", 0),
+                    # v1 老条目的计数在 progress 顶层——run 缺失时回退读它
+                    "pages": run.get("pages", prog.get("pages", 0)),
+                    "msgs_seen": run.get("seen", prog.get("msgs_seen", 0)),
+                    "imgs": run.get("imgs", prog.get("imgs", 0)),
+                    "vids": run.get("vids", prog.get("vids", 0)),
+                    "texts": run.get("texts", prog.get("texts", 0)),
+                    "skipped": run.get("skipped", prog.get("skipped", 0)),
+                    "errors": run.get("errors", prog.get("errors", 0)),
+                    "hb": run.get("hb", prog.get("hb", 0)),
                     "drain_pending": run.get("drain_pending", 0),
                 }
                 out = {k: v for k, v in it.items() if k != "progress"}
@@ -996,7 +997,7 @@ class QueueExecutor:
         first_full = head is None and cursor is None
         while not ctx.stop_now():
             raw, next_cursor = await self._guarded(
-                lambda c=cursor: self.pager(scope, c))
+                lambda c=cursor: self.pager(cid, scope, c))
             raw = list(raw or [])
             if not raw:
                 break

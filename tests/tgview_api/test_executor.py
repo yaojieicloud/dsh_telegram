@@ -104,8 +104,8 @@ class FakePager:
         self.pages = {k: list(v) for k, v in pages_by_scope.items()}
         self.calls = []
 
-    async def __call__(self, scope, cursor):
-        self.calls.append((scope, cursor))
+    async def __call__(self, cid, scope, cursor):
+        self.calls.append((cid, scope, cursor))
         seq = self.pages.get(scope)
         if not seq:
             return [], None
@@ -351,7 +351,7 @@ class TestCrashRecovery(unittest.TestCase):
             wait_until(lambda: (snap_item(ex2) or {}).get("status") == "done",
                        timeout=20, what="B 续扫完成")
             # 续扫起点 = A 的游标
-            self.assertEqual(pager_b.calls[0], ("main", 200))
+            self.assertEqual(pager_b.calls[0], (CID, "main", 200))
             # page1 + page2 的媒体全部落盘，各一次
             self.assertEqual(download_counts(client), {301: 1, 302: 1, 201: 1})
             self.assertEqual(len(media_files(self.tmp)), 3)

@@ -40,6 +40,9 @@ from telethon.tl.functions.messages import (
 )
 from telethon.tl.functions.channels import GetFullChannelRequest
 
+# 执行核心（REQ-1 重造）：同目录模块；脚本方式运行时 sys.path 含本目录
+from executor import QueueExecutor
+
 PORT = 35999
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL_SESSION = r"C:\Users\Yaojie\.dsh\skills\tg-download\session.txt"
@@ -757,17 +760,12 @@ def _bulk_thumb(cid, mid):
 _VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv", ".wmv", ".ogv", ".3gp")
 
 
-# ---------------- 缓存队列（2026-12-26 阿垚决策：进程内调度线程） ----------------
-# 状态落盘 queue.json：state=running/paused/stopped 记录意图，
-# 意外重启后 running 接着跑、stopped/paused 保持不动；running 中的项回 pending 断点续跑。
+# ---------------- 缓存队列状态文件（执行核心在 executor.py，REQ-1 重造） ----------------
 QUEUE_JSON = os.path.join(CACHE, "queue.json")
-_QUEUE_LOCK = threading.Lock()
-_QUEUE_MEM = {"state": "stopped", "items": [], "settings": {"video_min": 600}}
-_QUEUE_STOP = [False]     # 停止：掐当前下载并清残件
-_QUEUE_PAUSE = [False]    # 暂停：当前项下完再停
-_QUEUE_FUT = [None]       # 当前 item 的 future，停止时跨线程 cancel
 _VERIFY_REPORT = os.path.join(CACHE, "verify-report.json")
 DL_DIR_SAFE = r"C:\Users\Yaojie\Downloads"
+# 预抓路径沿用的增量重叠窗口（条）；队列路径已改用 executor.OVERLAP（P3 收编时统一）
+_Q_OVERLAP = 200
 
 
 def _dl_name_ok(fn):
@@ -775,173 +773,8 @@ def _dl_name_ok(fn):
     return bool(re.match(r"^\d+_\w", fn)) or bool(re.match(r"^\d+_\d+\.", fn))
 
 
-def _queue_load():
-    try:
-        with open(QUEUE_JSON, encoding="utf-8-sig") as f:
-            d = json.load(f)
-        _QUEUE_MEM["state"] = d.get("state") or "stopped"
-        _QUEUE_MEM["items"] = d.get("items") or []
-        st = d.get("settings") or {}
-        if st.get("video_min"):
-            _QUEUE_MEM["settings"]["video_min"] = max(0, int(st["video_min"]))
-    except Exception:
-        _QUEUE_MEM["state"] = "stopped"
-        _QUEUE_MEM["items"] = []
-    for it in _QUEUE_MEM["items"]:
-        if it.get("status") == "running":
-            it["status"] = "pending"   # 上次会话跑一半的：回 pending 续跑
-        it.setdefault("progress", {})
-        it.setdefault("error", "")
-
-
-def _queue_save():
-    try:
-        tmp = QUEUE_JSON + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_QUEUE_MEM, f, ensure_ascii=False)
-        os.replace(tmp, QUEUE_JSON)
-    except OSError:
-        pass
-
-
-def _queue_snapshot():
-    with _QUEUE_LOCK:
-        rep = None
-        try:
-            with open(_VERIFY_REPORT, encoding="utf-8-sig") as f:
-                rep = json.load(f)
-        except Exception:
-            rep = None
-        return {"state": _QUEUE_MEM["state"], "items": _QUEUE_MEM["items"],
-                "settings": dict(_QUEUE_MEM["settings"]),
-                "cache_gb": _cache_footprint_gb(),
-                "log": list(_QLOG[-120:]),
-                "last_scan": {k: rep.get(k) for k in ("ts", "scanned", "invalid", "deleted", "bytes_freed")} if rep else None}
-
-
-def _queue_add(cid, topic, title):
-    with _QUEUE_LOCK:
-        for it in _QUEUE_MEM["items"]:
-            if it["cid"] == int(cid) and it.get("topic") == (int(topic) if topic else None):
-                return it
-        it = {
-            "id": "%s_%s" % (cid, topic if topic else "main"),
-            "cid": int(cid), "topic": int(topic) if topic else None,
-            "title": title or str(cid), "status": "pending",
-            "added_at": _time.time(), "progress": {}, "error": "",
-        }
-        _QUEUE_MEM["items"].append(it)
-        _queue_save()
-        return it
-
-
-def _queue_find(qid):
-    with _QUEUE_LOCK:
-        return next((it for it in _QUEUE_MEM["items"] if it["id"] == qid), None)
-
-
-def _queue_set_state(st):
-    with _QUEUE_LOCK:
-        _QUEUE_MEM["state"] = st
-        if st == "running":
-            _QUEUE_PAUSE[0] = False
-            _QUEUE_STOP[0] = False
-        _queue_save()
-
-
-def _queue_pause():
-    with _QUEUE_LOCK:
-        _QUEUE_PAUSE[0] = True
-        _QUEUE_MEM["state"] = "paused"
-        _queue_save()
-    _qlog("暂停：当前项下完再停")
-
-
-def _queue_stop():
-    with _QUEUE_LOCK:
-        _QUEUE_MEM["state"] = "stopped"
-        _QUEUE_PAUSE[0] = False
-        _QUEUE_STOP[0] = True
-        _queue_save()
-    _qlog("停止：掐当前下载")
-    fut = _QUEUE_FUT[0]
-    if fut is not None:
-        try:
-            fut.cancel()
-        except Exception:
-            pass
-
-
-def _queue_item_action(qid, action):
-    with _QUEUE_LOCK:
-        it = next((x for x in _QUEUE_MEM["items"] if x["id"] == qid), None)
-        if not it:
-            return None
-        if action == "cancel" and it["status"] in ("pending", "running"):
-            it["status"] = "cancelled"
-            _QUEUE_STOP[0] = True   # running 项交给调度线程掐
-        elif action == "retry" and it["status"] in ("failed", "cancelled", "done", "skipped"):
-            # 重试 = 续扫/增量：水位和游标都保留，只补没走完和新消息
-            it["status"] = "pending"
-            it["error"] = ""
-        elif action == "rescan":
-            # 重新扫 = 清水位/游标/计数，从头全量来
-            prog = it.setdefault("progress", {})
-            for k in ("cursors", "heads", "scan_at", "topics_done_ids"):
-                prog.pop(k, None)
-            for k in ("pages", "msgs_seen", "imgs", "vids", "texts", "errors", "skipped", "hb"):
-                prog.pop(k, None)
-            it.pop("total_posts", None)
-            it["status"] = "pending"
-            it["error"] = ""
-        elif action == "remove":
-            _QUEUE_MEM["items"] = [x for x in _QUEUE_MEM["items"] if x["id"] != qid]
-        _queue_save()
-        return it
-
-
-_TEXT_SEEN = {}
-
-
-def _q_append_text(item, folder, m, txt):
-    """纯文本帖落 posts.md：本地写、秒级完成、去重"""
-    seen = _TEXT_SEEN.get(item["id"])
-    if seen is None:
-        seen = set()
-        _TEXT_SEEN[item["id"]] = seen
-        for dirpath, _dn, fnames in os.walk(folder):
-            if "posts.md" in fnames:
-                try:
-                    with open(os.path.join(dirpath, "posts.md"), encoding="utf-8") as f:
-                        seen |= {int(x) for x in re.findall(r"^\[(\d+)\]", f.read(), re.M)}
-                except Exception:
-                    pass
-    if m.id in seen:
-        return
-    seen.add(m.id)
-    os.makedirs(folder, exist_ok=True)
-    try:
-        dt = m.date.strftime("%Y-%m-%d %H:%M")
-    except Exception:
-        dt = ""
-    with open(os.path.join(folder, "posts.md"), "a", encoding="utf-8") as f:
-        f.write("[%d] %s\n%s\n\n" % (m.id, dt, txt.replace("\n", " ")[:500]))
-    prog = item.setdefault("progress", {})
-    prog["texts"] = prog.get("texts", 0) + 1
-    prog["hb"] = _time.time()
-    _queue_save()
-    _qlog("[%d] %s · 缓存完成（文本）" % (m.id, _bulk_msg_title(m, "媒体帖")[:24]))
-
-
 _CACHE_FP = [0.0, 0.0]
 
-_QLOG = []
-
-
-def _qlog(msg):
-    _QLOG.append("%s %s" % (_time.strftime("%H:%M:%S"), msg))
-    if len(_QLOG) > 300:
-        del _QLOG[:-300]
 
 
 def _cache_footprint_gb():
@@ -963,43 +796,6 @@ def _cache_footprint_gb():
     _CACHE_FP[0] = now
     _CACHE_FP[1] = round(total / 1073741824.0, 2)
     return _CACHE_FP[1]
-
-
-def _fmt_sz(n):
-    n = float(n or 0)
-    for u in ("B", "KB", "MB", "GB"):
-        if n < 1024 or u == "GB":
-            return ("%d%s" if u == "B" else "%.1f%s") % (n, u)
-        n /= 1024.0
-
-
-def _queue_video_min():
-    with _QUEUE_LOCK:
-        return int(_QUEUE_MEM["settings"].get("video_min") or 600)
-
-
-def _queue_set_video_min(value):
-    """全局统一门槛：所有 pending/running 项共用，不再逐条设"""
-    with _QUEUE_LOCK:
-        _QUEUE_MEM["settings"]["video_min"] = max(0, int(value or 0))
-        _queue_save()
-        return dict(_QUEUE_MEM["settings"])
-
-
-def _queue_clear_done():
-    with _QUEUE_LOCK:
-        _QUEUE_MEM["items"] = [x for x in _QUEUE_MEM["items"]
-                               if x["status"] not in ("done", "cancelled")]
-        _queue_save()
-
-
-def _queue_reorder(order):
-    with _QUEUE_LOCK:
-        by_id = {x["id"]: x for x in _QUEUE_MEM["items"]}
-        new = [by_id[i] for i in order if i in by_id]
-        new += [x for x in _QUEUE_MEM["items"] if x["id"] not in order]
-        _QUEUE_MEM["items"] = new
-        _queue_save()
 
 
 # ---- 完验：ffprobe 快检（moov/流索引读得出来才算能用） ----
@@ -1084,443 +880,6 @@ def _queue_scan_videos():
         json.dump(rep, f, ensure_ascii=False, indent=1)
     os.replace(tmp, _VERIFY_REPORT)
     return rep
-
-
-# ---- 调度线程：串行消费队列，人肉节奏，FloodWait 退让 ----
-import random as _qrand
-import concurrent.futures as _cf
-
-
-async def _q_pace(item, lo, hi):
-    while _QUEUE_PAUSE[0] or _QUEUE_STOP[0]:
-        await asyncio.sleep(0.5)
-    await asyncio.sleep(_qrand.uniform(lo, hi))
-
-
-async def _q_guarded(fn):
-    for attempt in (0, 1):
-        try:
-            # 单调用 90s 封顶：telethon 内部对 429 风暴会无限重连，
-            # 不套超时 walker 会假装活着地挂死
-            return await asyncio.wait_for(fn(), 90)
-        except Exception as exc:
-            if type(exc).__name__ == "FloodWaitError":
-                wait = int(getattr(exc, "value", 0) or 0)
-                # 短退让等一等再试；等太长就抛出去让条目 failed，界面给重试按钮
-                if wait and wait <= 120 and attempt == 0:
-                    _wlog("[q] flood wait %ss, backoff" % wait)
-                    _qlog("flood %ss，退让等待" % wait)
-                    await asyncio.sleep(wait + _qrand.randint(1, 3))
-                    continue
-                _wlog("[q] flood wait %ss too long, fail item" % wait)
-                _qlog("flood %ss 太长，本条失败待重试" % wait)
-                raise
-            raise
-
-
-async def _q_lane(client, item, folder, queue, is_video):
-    vm = _queue_video_min()
-    prog = item.setdefault("progress", {})
-    while True:
-        # 暂停/停止在 get 之前等：get 之后才检查会漏 task_done 挂死 join
-        while _QUEUE_PAUSE[0] and not _QUEUE_STOP[0]:
-            await asyncio.sleep(0.5)
-        m, base = await queue.get()
-        if m is None or _QUEUE_STOP[0]:
-            queue.task_done()
-            return
-        try:
-            title = _bulk_msg_title(m, "媒体帖")[:24]
-            if is_video:
-                dur = getattr(getattr(m, "media", None), "video", None)
-                dur = getattr(dur, "duration", None) if dur else None
-                if dur is None or dur <= vm:
-                    prog["skipped"] = prog.get("skipped", 0) + 1
-                    _qlog("[%d] %s · 跳过（视频 %ss 低于门槛）" % (m.id, title, dur))
-                    continue
-                if _bulk_existing(base):
-                    prog["skipped"] = prog.get("skipped", 0) + 1
-                    _qlog("[%d] %s · 跳过（已缓存）" % (m.id, title))
-                    continue
-                await _q_pace(item, 3.0, 8.0)
-                _qlog("[%d] %s · 开始缓存…" % (m.id, title))
-                p = await _q_guarded(lambda: client.download_media(m, file=base))
-                sz = os.path.getsize(p) if p and os.path.exists(p) else 0
-                ok, reason = _verify_media(p) if p else (False, "no-path")
-                if not ok:
-                    prog["errors"] = prog.get("errors", 0) + 1
-                    _wlog("[q] verify-fail %s: %s" % (p, reason))
-                    for q in glob.glob(base + ".*"):
-                        try:
-                            os.remove(q)
-                        except OSError:
-                            pass
-                else:
-                    prog["vids"] = prog.get("vids", 0) + 1
-                    prog["posts"] = prog.get("posts", 0) + 1
-                    _qlog("[%d] %s · 缓存完成（视频 %s）" % (m.id, title, _fmt_sz(sz)))
-                    if sz > 10 * 1024 * 1024:
-                        await asyncio.sleep(min(15.0, sz / (10 * 1024 * 1024)))
-            else:
-                if _bulk_existing(base):
-                    _qlog("[%d] %s · 跳过（已缓存）" % (m.id, title))
-                    continue
-                await _q_pace(item, 0.8, 2.0)
-                _qlog("[%d] %s · 开始缓存…" % (m.id, title))
-                p = await _q_guarded(lambda: client.download_media(m, file=base))
-                if p:
-                    prog["imgs"] = prog.get("imgs", 0) + 1
-                    prog["posts"] = prog.get("posts", 0) + 1
-                    _qlog("[%d] %s · 缓存完成（图 %s）" % (m.id, title, _fmt_sz(os.path.getsize(p))))
-        except asyncio.CancelledError:
-            # 停止/取消：清残件再往外抛
-            for q in glob.glob(base + ".*"):
-                try:
-                    os.remove(q)
-                except OSError:
-                    pass
-            raise
-        except Exception as exc:
-            prog["errors"] = prog.get("errors", 0) + 1
-            _wlog("[q] lane exc %s: %s: %s" % (m.id, type(exc).__name__, str(exc)[:120]))
-            _qlog("[%d] %s · 缓存失败（%s: %s）" % (m.id, title, type(exc).__name__, str(exc)[:80]))
-        finally:
-            # task_done 统一在这扣：业务分支（跳过/完成/失败）只 continue/raise，别再调
-            # （双扣会把 _unfinished_tasks 扣穿 → ValueError → lane 死 → join 永挂）
-            prog["hb"] = _time.time()
-            queue.task_done()
-            _queue_save()
-
-
-# 增量/续扫的自愈重叠窗口（条）：崩溃或下载失败可能留下"扫过但没落盘"的洞，
-# 每次增量/续扫往回多查这么多条，文件存在即跳（_bulk_existing），洞自动补上。
-_Q_OVERLAP = 200
-
-
-async def _q_walk(client, item, folder, pages_fn, scope_key, cursor=None, head=None):
-    """逐页遍历一个 scope，分类入队。pages_fn(after) -> (消息列表 旧→新, next_after)。
-
-    游标语义：cursor = 下一页的 offset；ID >= cursor 的消息都已扫过。
-      cursor=None, head=None → 全量扫（最新往旧翻到底）
-      cursor=N               → 续扫：从 N 往旧接着翻
-      head=M                 → 增量：只处理 (M-overlap, 最新]，翻到 overlap 下界即停
-    返回本次扫到的最大消息 ID（没扫到消息返回 None）。水位/游标逐页落盘（原子写），
-    崩溃或手动停后从游标续，不重头。
-    """
-    prog = item.setdefault("progress", {})
-    cursors = prog.setdefault("cursors", {})
-    scan_at = prog.setdefault("scan_at", {})
-    after = cursor
-    if cursor is not None:
-        _qlog("续扫起点 #%s（ID >= 该值的都已扫过，从这儿往旧接着翻）" % cursor)
-    max_id = None
-    floor = (head - _Q_OVERLAP + 1) if head is not None else None
-    img_q = asyncio.Queue()
-    vid_q = asyncio.Queue()
-    lanes = [
-        asyncio.ensure_future(_q_lane(client, item, folder, img_q, False)),
-        asyncio.ensure_future(_q_lane(client, item, folder, vid_q, True)),
-    ]
-    try:
-        while not _QUEUE_STOP[0]:
-            out = await _q_guarded(lambda: pages_fn(after))
-            if not out:
-                break
-            msgs, next_after = out
-            msgs = list(msgs or [])
-            prog["pages"] = prog.get("pages", 0) + 1
-            prog["msgs_seen"] = prog.get("msgs_seen", 0) + len(msgs)
-            prog["hb"] = _time.time()
-            if not msgs:
-                _queue_save()
-                break
-            # 页内顺序无关：ID 极值用聚合算（pages_fn 统一旧→新，但不赌死）
-            page_min = min(int(m.id) for m in msgs)
-            page_max = max(int(m.id) for m in msgs)
-            if max_id is None or page_max > max_id:
-                max_id = page_max
-            if after is None and head is None and scope_key not in scan_at:
-                # 全量扫起步：记下"扫的时候最新到哪"（= 本页最大 ID），续扫时补它之后的新增用
-                scan_at[scope_key] = page_max
-            _qlog("扫描 第%d页 · %d 条 · 累计 %d 条" % (prog["pages"], len(msgs), prog["msgs_seen"]))
-            for m in msgs:
-                if floor is not None and m.id < floor:
-                    continue  # 增量窗口外：水位已覆盖且不在重叠区，跳过
-                md = getattr(m, "media", None)
-                if md is None:
-                    txt = (getattr(m, "message", "") or "").strip()
-                    if txt:
-                        _q_append_text(item, folder, m, txt)
-                    continue
-                kind = type(md).__name__
-                base = os.path.join(folder, "%s_%s" % (m.id, _bulk_msg_title(m, "主消息流")))
-                if kind == "MessageMediaPhoto":
-                    img_q.put_nowait((m, base))
-                elif kind == "MessageMediaVideo":
-                    vid_q.put_nowait((m, base))
-            # 游标落盘（仅全量/续扫趟）：下一页从 page_min 往旧接（ID < page_min，零重复）。
-            # 增量趟（floor 给定）不写游标——别覆盖全量扫留下的续扫点。
-            if next_after is not None and floor is None:
-                cursors[scope_key] = next_after
-            _queue_save()  # 每页都存：hb/计数要活着，崩溃续扫才有的凭据
-            if floor is not None and page_min < floor:
-                break  # 翻过重叠区下界，增量完成
-            after = next_after
-            if next_after is None or len(msgs) < 100:
-                if floor is None:
-                    # 全量走完：这个 scope 的总帖数已知
-                    item["total_posts"] = (item.get("total_posts") or 0) + prog.get("msgs_seen", 0)
-                    _qlog("走完全量：%s 共 %s 条" % (item.get("title"), item.get("total_posts")))
-                    cursors.pop(scope_key, None)  # 没有可续的游标了
-                break
-            await _q_pace(item, 2.0, 5.0)
-    finally:
-        # 哨兵放队让 lane 退出：否则 lane  drains 完堵在 get()，join 永挂
-        img_q.put_nowait((None, None))
-        vid_q.put_nowait((None, None))
-        try:
-            await img_q.join()
-            await vid_q.join()
-        except asyncio.CancelledError:
-            # walk 被取消（手动停止）：join 等不到头。不能就这么走——
-            # 不掐 lane 的话僵尸 lane 会接着啃旧队列，跟下一轮的 lane 撞车重复下载
-            pass
-        for lk in lanes:
-            lk.cancel()
-        await asyncio.gather(*lanes, return_exceptions=True)
-    return max_id
-
-
-async def _q_latest_id(client, cid, topic=None):
-    """频道（或分组）当前最新消息 ID：1 次 RPC。拿不到返回 None。"""
-    from telethon.tl.types import PeerChannel
-    from telethon.tl.functions.messages import GetRepliesRequest
-    peer = PeerChannel(cid)
-    try:
-        if topic:
-            res = await client(GetRepliesRequest(
-                peer=peer, msg_id=topic, offset_id=0, offset_date=None,
-                add_offset=0, max_id=0, min_id=0, hash=0, limit=1))
-            ms = list(getattr(res, "messages", None) or [])
-        else:
-            ms = list(await client.get_messages(peer, limit=1) or [])
-        if not ms:
-            return None
-        # GetReplies 默认最新在前；get_messages 升序——两种都按最大 ID 算
-        return max(int(m.id) for m in ms)
-    except Exception:
-        return None
-
-
-async def _q_walk_scope(client, item, folder, pages_fn, scope_key):
-    """一个 scope 的完整执行策略：增量 / 续扫 / 全量。返回 True=被停止打断（还有没走完的）。"""
-    prog = item.setdefault("progress", {})
-    cursors = prog.setdefault("cursors", {})
-    heads = prog.setdefault("heads", {})
-    scan_at = prog.setdefault("scan_at", {})
-    cid = int(item["cid"])
-    cursor = cursors.get(scope_key)
-    head = heads.get(scope_key)
-    if head is not None:
-        # 增量：先 1 次 RPC 看有没有新消息，没有就直接完事（阿垚要的"最后一条已缓存就跳"）
-        latest = await _q_latest_id(client, cid, item.get("topic") if scope_key != "main" else None)
-        if latest is not None and latest <= head:
-            _qlog("增量检查：%s 最新 #%s <= 水位 #%s，没有新消息，跳过" % (item.get("title"), latest, head))
-            return False
-        m = await _q_walk(client, item, folder, pages_fn, scope_key, cursor=None, head=head)
-        heads[scope_key] = max(m, head) if m else head
-        return bool(_QUEUE_STOP[0])
-    if cursor is not None:
-        # 续扫：先补 scan_at 之后的新增（如果记过），再从游标往旧接着翻
-        sa = scan_at.get(scope_key)
-        m1 = None
-        if sa is not None:
-            latest = await _q_latest_id(client, cid, item.get("topic") if scope_key != "main" else None)
-            if latest is not None and latest > sa:
-                m1 = await _q_walk(client, item, folder, pages_fn, scope_key, cursor=None, head=sa)
-                if m1 and not _QUEUE_STOP[0]:
-                    # 补完这段新增：scan_at 推到这，下次续扫不用再重补。
-                    # 游标不动：pass A 不写游标，全量扫留下的续扫点才是对的接续位置
-                    scan_at[scope_key] = m1
-                    _queue_save()
-        m2 = await _q_walk(client, item, folder, pages_fn, scope_key, cursor=cursor, head=None)
-        # _q_walk 全量走完会自己清游标；被停打断则游标保留，下次接着来
-        best = max(x for x in (m1, m2) if x) if (m1 or m2) else None
-        if best and not _QUEUE_STOP[0]:
-            heads[scope_key] = best
-        return bool(_QUEUE_STOP[0])
-    # 全量（首次）：_q_walk 第一页会自己记 scan_at
-    m = await _q_walk(client, item, folder, pages_fn, scope_key, cursor=None, head=None)
-    if m:
-        heads[scope_key] = m
-    return bool(_QUEUE_STOP[0])
-
-
-async def _queue_run_item(item):
-    cid, topic = int(item["cid"]), item.get("topic")
-    client = get_client()
-    from telethon.tl.types import PeerChannel
-    from telethon.tl.functions.messages import GetForumTopicsRequest, GetRepliesRequest
-    prog = item.setdefault("progress", {})
-    title = item.get("title") or str(cid)
-    root = os.path.join(BULK_ROOT, _bulk_sanitize(title, 60))
-    os.makedirs(root, exist_ok=True)
-    _img, _vid, _txt = set(), set(), set()
-    for dirpath, _dn, fnames in os.walk(root):
-        for fn in fnames:
-            m = re.match(r"^(\d+)_", fn)
-            if not m:
-                continue
-            (_vid if os.path.splitext(fn)[1].lower() in _VIDEO_EXTS else _img).add(m.group(1))
-        if "posts.md" in fnames:
-            try:
-                with open(os.path.join(dirpath, "posts.md"), encoding="utf-8") as f:
-                    _txt |= {int(x) for x in re.findall(r"^\[(\d+)\]", f.read(), re.M)}
-            except Exception:
-                pass
-    item["base_imgs"] = len(_img)
-    item["base_vids"] = len(_vid)
-    item["base_texts"] = len(_txt)
-    item["base_cached"] = len(_img | _vid | _txt)
-    # 本轮计数归零重来；游标/水位（cursors/heads/scan_at）是跨轮资产，保留。
-    # 2026-12-27 阿垚决策：不再整个 wipe progress——那等于每次都从第一页重扫。
-    for k in ("pages", "msgs_seen", "imgs", "vids", "texts", "errors", "skipped", "hb"):
-        prog.pop(k, None)
-    peer = PeerChannel(cid)
-
-    async def _main_pages(after):
-        # 倒序缓存：最新一页起步，offset_id 往旧翻。
-        # get_messages 返回降序（新→旧）；统一 reverse 成旧→新，和分组翻页一致：
-        # 下一页 offset 取本页最旧那条（ID 严格小于它），零重复往前翻。
-        # 2026-12-27 修复：原来直接用 msgs[0].id（降序=本页最大）当 offset，
-        # 每页 99 条重复只有 1 条新——264 页才推进 264 条唯一消息。
-        if after:
-            msgs = await client.get_messages(peer, offset_id=after, limit=100)
-        else:
-            msgs = await client.get_messages(peer, limit=100)
-        msgs = list(msgs or [])
-        msgs.reverse()
-        if not msgs:
-            return msgs, None
-        return msgs, (msgs[0].id if len(msgs) == 100 else None)
-
-    if topic:
-        label = "topic%d" % topic
-        async def _topic_pages(after):
-            if after:
-                res = await client(GetRepliesRequest(
-                    peer=peer, msg_id=topic, offset_id=after, offset_date=None,
-                    add_offset=0, max_id=after, min_id=0, hash=0, limit=100))
-            else:
-                res = await client(GetRepliesRequest(
-                    peer=peer, msg_id=topic, offset_id=0, offset_date=None,
-                    add_offset=0, max_id=0, min_id=0, hash=0, limit=100))
-            msgs = list(res.messages or [])
-            msgs.reverse()
-            # 分组往旧翻：下一页 offset 取本页最旧那条
-            return msgs, (msgs[0].id if len(msgs) == 100 else None)
-        try:
-            res = await client(GetRepliesRequest(
-                peer=peer, msg_id=topic, offset_id=0, offset_date=None,
-                add_offset=0, max_id=0, min_id=0, hash=0, limit=1))
-            c = int(getattr(res, "count", 0) or 0)
-            if c > 1:
-                item["total_posts"] = c
-        except Exception:
-            pass
-        await _q_walk_scope(client, item, os.path.join(root, label), _topic_pages, label)
-    else:
-        stopped = await _q_walk_scope(client, item, os.path.join(root, "00_主消息流"), _main_pages, "main")
-        if stopped:
-            return
-        try:
-            ft = await _q_guarded(lambda: client(GetForumTopicsRequest(
-                peer=peer, offset_date=None, offset_id=0, offset_topic=0, limit=100)))
-            topics = [t for t in (getattr(ft, "topics", None) or []) if not getattr(t, "hidden", False)]
-        except Exception:
-            topics = []
-        done_ids = set(prog.setdefault("topics_done_ids", []))
-        for t in topics:
-            if _QUEUE_STOP[0]:
-                break
-            if t.id in done_ids:
-                continue  # 这个分组上次已走完（增量/续扫各自判断）
-            label = "topic%d" % t.id
-            tid = t.id
-
-            async def _tp(after, _tid=tid):
-                if after:
-                    res = await client(GetRepliesRequest(
-                        peer=peer, msg_id=_tid, offset_id=after, offset_date=None,
-                        add_offset=0, max_id=after, min_id=0, hash=0, limit=100))
-                else:
-                    res = await client(GetRepliesRequest(
-                        peer=peer, msg_id=_tid, offset_id=0, offset_date=None,
-                        add_offset=0, max_id=0, min_id=0, hash=0, limit=100))
-                msgs = list(res.messages or [])
-                msgs.reverse()
-                return msgs, (msgs[0].id if len(msgs) == 100 else None)
-
-            stopped = await _q_walk_scope(client, item, os.path.join(root, label), _tp, label)
-            if stopped:
-                break
-            prog.setdefault("topics_done_ids", []).append(t.id)
-            _queue_save()
-
-
-def _queue_scheduler_loop():
-    while True:
-        _time.sleep(2)
-        try:
-            with _QUEUE_LOCK:
-                if _QUEUE_MEM["state"] != "running":
-                    continue
-                item = next((x for x in _QUEUE_MEM["items"] if x["status"] == "pending"), None)
-                if item is None:
-                    continue
-                # 封禁频道直接跳过（banned.json 本地读，不发 RPC）：
-                # 封了的频道翻不动历史也下不了媒体，别浪费队列位
-                if int(item["cid"]) in _banned():
-                    item["status"] = "skipped"
-                    item["error"] = "频道封禁，跳过（解除封禁后点重试可恢复）"
-                    item["finished_at"] = _time.time()
-                    _queue_save()
-                    _qlog("[%s] 封禁跳过" % item.get("title"))
-                    continue
-                item["status"] = "running"
-                item["started_at"] = _time.time()
-                item["error"] = ""
-                _QUEUE_STOP[0] = False
-                _queue_save()
-                _qlog("[%s] 开始 · %s" % (item.get("title"), "分组#" + str(item.get("topic")) if item.get("topic") else "主消息流+全部"))
-            fut = asyncio.run_coroutine_threadsafe(_queue_run_item(item), _loop)
-            _QUEUE_FUT[0] = fut
-            try:
-                fut.result()
-                with _QUEUE_LOCK:
-                    if item["status"] == "running":
-                        item["status"] = "done"
-                        item["finished_at"] = _time.time()
-                _qlog("[%s] 缓存完成" % item.get("title"))
-            except (asyncio.CancelledError, _cf.CancelledError):
-                # fut.cancel() 抛的是 concurrent.futures.CancelledError，两个都接
-                with _QUEUE_LOCK:
-                    item["status"] = "pending"
-                    item["error"] = "手动停止，待重试"
-                    _QUEUE_STOP[0] = False
-            except Exception as exc:
-                with _QUEUE_LOCK:
-                    if item["status"] == "running":
-                        item["status"] = "failed"
-                        item["error"] = ("%s: %s" % (type(exc).__name__, exc))[:200]
-                        item["finished_at"] = _time.time()
-                    _QUEUE_STOP[0] = False
-                _qlog("[%s] 失败：%s" % (item.get("title"), ("%s: %s" % (type(exc).__name__, exc))[:120]))
-            finally:
-                _QUEUE_FUT[0] = None
-                _queue_save()
-        except Exception:
-            pass
 
 
 def _cached_videos(limit=2000):
@@ -2631,6 +1990,79 @@ def get_client():
 def call(coro, timeout=90):
     return asyncio.run_coroutine_threadsafe(coro, _loop).result(timeout)
 
+# ---------------- 缓存队列执行核心接线（REQ-1-1-4 切换，2026-12-27） ----------------
+# 旧调度族（_queue_*/_q_* 的 walk/lane/调度线程）已删；状态机/监督者/统一执行器
+# 见 executor.py。HTTP 契约由 _queue_snapshot_v2 兼容层维持（client.js 零改动）。
+
+
+async def _queue_client_factory():
+    """条目协程用的主客户端（断线自动重建，跑在共享 _loop 上）。"""
+    return get_client()
+
+
+async def _queue_pager(cid, scope, cursor):
+    """真 telethon 翻页器：返回 (msgs 旧→新, next_cursor)；next_cursor=None 翻完。
+    main：get_messages 新→旧翻页，reverse 成旧→新，下一页 offset=本页最旧
+    （2026-12-27 修复语义：旧取 msgs[0] 降序位会每页 99 条重复）；
+    topic{id}：GetReplies 话题翻页。"""
+    client = get_client()
+    peer = PeerChannel(cid)
+    if scope == "main":
+        kw = {"limit": 100}
+        if cursor:
+            kw["offset_id"] = cursor
+            kw["max_id"] = cursor
+        msgs = list(await client.get_messages(peer, **kw) or [])
+        msgs.reverse()
+        return msgs, (msgs[0].id if len(msgs) == 100 else None)
+    topic = int(scope[len("topic"):])
+    kw2 = {"offset_id": cursor or 0, "offset_date": None, "add_offset": 0,
+           "max_id": cursor or 0, "min_id": 0, "hash": 0, "limit": 100}
+    res = await client(GetRepliesRequest(peer=peer, msg_id=topic, **kw2))
+    msgs = list(res.messages or [])
+    msgs.reverse()
+    return msgs, (msgs[0].id if len(msgs) == 100 else None)
+
+
+async def _queue_list_topics(client, peer):
+    """论坛话题清单（隐藏话题滤除）。"""
+    ft = await client(GetForumTopicsRequest(
+        peer=peer, offset_date=None, offset_id=0, offset_topic=0, limit=100))
+    return [(t.id, txt(getattr(t, "title", None))) for t in (ft.topics or [])
+            if not getattr(t, "hidden", False)]
+
+
+EXECUTOR = QueueExecutor(
+    loop=_loop,
+    journal_path=QUEUE_JSON,
+    mirror_dir=MIRROR_DIR,
+    bulk_root=BULK_ROOT,
+    client_factory=_queue_client_factory,
+    peer_factory=lambda cid: PeerChannel(cid),
+    pager=_queue_pager,
+    list_topics=_queue_list_topics,
+    verify=_verify_media,
+    banned=lambda cid: int(cid) in _banned(),
+)
+
+
+def _queue_snapshot_v2():
+    """/queue 响应组装：执行器快照（v2 状态机 + run 计数摊平，v1 老条目回退兼容）
+    + v1 附加字段（cache_gb / last_scan）。"""
+    snap = EXECUTOR.snapshot()
+    snap["cache_gb"] = _cache_footprint_gb()
+    rep = None
+    try:
+        with open(_VERIFY_REPORT, encoding="utf-8-sig") as f:
+            rep = json.load(f)
+    except Exception:
+        pass
+    snap["last_scan"] = ({k: rep.get(k) for k in
+                          ("ts", "scanned", "invalid", "deleted", "bytes_freed")}
+                         if rep else None)
+    return snap
+
+
 
 def avatar_color(seed):
     h = int(hashlib.md5(str(seed).encode()).hexdigest()[:6], 16) % 360
@@ -3453,7 +2885,7 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/banned":
                 self._send(sorted(_banned()))
             elif u.path == "/queue":
-                self._send(_queue_snapshot())
+                self._send(_queue_snapshot_v2())
             elif u.path == "/cachedvids":
                 name = (q.get("name", [""])[0] or "").strip()
                 try:
@@ -3982,27 +3414,27 @@ class Handler(BaseHTTPRequestHandler):
             action = body.get("action") or ""
             qid = body.get("id")
             if action == "add":
-                _queue_add(body.get("cid"), body.get("topic"), body.get("title"))
+                EXECUTOR.add(body.get("cid"), body.get("topic"), body.get("title"))
             elif action == "remove":
-                _queue_item_action(qid, "remove")
+                EXECUTOR.item_action(qid, "remove")
             elif action == "cancel":
-                _queue_item_action(qid, "cancel")
+                EXECUTOR.item_action(qid, "cancel")
             elif action == "retry":
-                _queue_item_action(qid, "retry")
+                EXECUTOR.item_action(qid, "retry")
             elif action == "rescan":
-                _queue_item_action(qid, "rescan")
+                EXECUTOR.item_action(qid, "rescan")
             elif action == "video_min":
-                _queue_set_video_min(body.get("value", 600))
+                EXECUTOR.set_video_min(body.get("value", 600))
             elif action == "reorder":
-                _queue_reorder(body.get("order") or [])
+                EXECUTOR.reorder(body.get("order") or [])
             elif action == "pause":
-                _queue_pause()
+                EXECUTOR.pause()
             elif action == "stop":
-                _queue_stop()
+                EXECUTOR.stop()
             elif action == "start":
-                _queue_set_state("running")
+                EXECUTOR.start()
             elif action == "clear_done":
-                _queue_clear_done()
+                EXECUTOR.clear_done()
             elif action == "scan":
                 def _scan_bg():
                     try:
@@ -4010,7 +3442,7 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception as exc:
                         _wlog("[q] scan exc %s" % type(exc).__name__)
                 threading.Thread(target=_scan_bg, daemon=True).start()
-            self._send(_queue_snapshot())
+            self._send(_queue_snapshot_v2())
         elif u.path == "/cachecheck":
             title = body.get("title") or ""
             ids = [int(x) for x in (body.get("ids") or []) if str(x).isdigit()]
@@ -4296,7 +3728,6 @@ if __name__ == "__main__":
     print("tgview_api listening on 127.0.0.1:%d pid=%d cache=%s" % (PORT, os.getpid(), CACHE_REAL), flush=True)
     # 缓存队列：绑定成功（= 我是唯一监听者）才加载状态 + 起调度线程；
     # 看门狗在重启缝隙里抢启的实例会在这之前 bind 失败退出，不会双跑调度
-    _queue_load()
     _pf_load_state()
-    threading.Thread(target=_queue_scheduler_loop, daemon=True).start()
+    EXECUTOR.start_dispatch()  # 绑定成功（唯一监听者）才起调度，防双跑
     srv.serve_forever()
