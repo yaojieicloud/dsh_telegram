@@ -1178,6 +1178,7 @@ window.__ModuleLoader__.load({
       const [qSnap, setQSnap] = useState(null);
       const [ctxMenu, setCtxMenu] = useState(null);
       const [dlFilter, setDlFilter] = useState("all");
+      const [dlTab, setDlTab] = useState("dl"); // 下载面板页签 dl=下载任务 / cv=缓存视频（BUG-1 双滚动条根治）
       const [cachedVids, setCachedVids] = useState([]);
       const [cvSearch, setCvSearch] = useState("");
       const [bulkStats, setBulkStats] = useState({});
@@ -2783,29 +2784,53 @@ window.__ModuleLoader__.load({
               h(
                 "div",
                 { className: "tgv-dltop" },
-                h("span", { className: "tgv-dltitle" }, "下载"),
-                h("span", { className: "tgv-dlcount" }, downloads.length + " 个任务 · " + dlActive + " 进行中"),
+                h("span", { className: "tgv-dltitle" }, "下载管理"),
+                h("span", { className: "tgv-dlcount" },
+                  dlTab === "dl"
+                    ? downloads.length + " 个任务 · " + dlActive + " 进行中"
+                    : cachedVids.length + " 条缓存视频"),
                 h("div", { className: "tgv-dlgrow" }),
                 h("button", { className: "tgv-xbtn", title: "关闭", onClick: () => setShowDl(false) }, "✕")
               ),
+              /* BUG-1 修复（2026-12-27）：页签互斥 + 全面板唯一滚动区。
+                 病根是加法生长——缓存视频列表后来插入下载面板，与下载任务列表
+                 各自带 overflow-y:auto 的 flex:1 容器平分面板高度 → 双滚动条
+                 各占半屏；且同一批缓存视频有两个数据源（/cachedvids 与
+                 /cached-videos）各自渲染、互不去重。 */
               h(
                 "div",
                 { className: "tgv-chipsf" },
-                [["all", "全部"], ["active", "进行中"], ["error", "失败"], ["done", "完成"]].map(([k, lab]) =>
-                  h("span", {
-                    key: k, className: "tgv-chipf" + (dlFilter === k ? " on" : ""),
-                    onClick: () => setDlFilter(k),
-                  }, lab)
-                )
+                h("span", {
+                  className: "tgv-chipf" + (dlTab === "dl" ? " on" : ""),
+                  onClick: () => setDlTab("dl"),
+                }, "下载任务"),
+                h("span", {
+                  className: "tgv-chipf" + (dlTab === "cv" ? " on" : ""),
+                  onClick: () => setDlTab("cv"),
+                }, "缓存视频")
               ),
-              h(
-                "div",
-                { className: "tgv-dldirrow" },
-                h("span", { className: "tgv-dllabel" }, "保存到"),
-                h("input", { className: "tgv-dldir", value: dlDir, placeholder: "下载目录", onChange: (e) => setDlDir(e.target.value) }),
-                h("button", { className: "tgv-dlact", onClick: saveDir }, "保存")
-              ),
-              recentDirs.length
+              dlTab === "dl"
+                ? h(
+                    "div",
+                    { className: "tgv-chipsf" },
+                    [["all", "全部"], ["active", "进行中"], ["error", "失败"], ["done", "完成"]].map(([k, lab]) =>
+                      h("span", {
+                        key: k, className: "tgv-chipf" + (dlFilter === k ? " on" : ""),
+                        onClick: () => setDlFilter(k),
+                      }, lab)
+                    )
+                  )
+                : null,
+              dlTab === "dl"
+                ? h(
+                    "div",
+                    { className: "tgv-dldirrow" },
+                    h("span", { className: "tgv-dllabel" }, "保存到"),
+                    h("input", { className: "tgv-dldir", value: dlDir, placeholder: "下载目录", onChange: (e) => setDlDir(e.target.value) }),
+                    h("button", { className: "tgv-dlact", onClick: saveDir }, "保存")
+                  )
+                : null,
+              dlTab === "dl" && recentDirs.length
                 ? h(
                     "div",
                     { className: "tgv-dlrecents" },
@@ -2814,104 +2839,117 @@ window.__ModuleLoader__.load({
                     )
                   )
                 : null,
-              h(
-                "div",
-                { className: "tgv-dldirrow" },
-                h("span", { className: "tgv-dllabel" }, "缓存"),
-                h(
-                  "span",
-                  { className: "tgv-dlmeta", style: { flex: 1, margin: 0 } },
-                  cacheStats
-                    ? "流 " + gb(cacheStats.streams.bytes) + "GB(" + cacheStats.streams.count +
-                      " 条) · 缩略 " + mb(cacheStats.thumbs.bytes) + "MB · 镜像 " + mb(cacheStats.mirror.bytes) +
-                      "MB · 上限 " + gb(cacheStats.capBytes) + "GB"
-                    : ""
-                ),
-                h("button", { className: "tgv-dlact", onClick: cleanLru }, "清理超上限"),
-                h("button", { className: "tgv-dlact", onClick: cleanAll }, "清流缓存")
-              ),
-              h(
-                "div",
-                { className: "tgv-dltop" },
-                h("span", { className: "tgv-dltitle" }, "缓存视频"),
-                h("span", { className: "tgv-dlcount" }, cachedVids.length + " 条"),
-                h("div", { className: "tgv-dlgrow" }),
-                h("input", {
-                  className: "tgv-dlsearch",
-                  value: cvSearch,
-                  placeholder: "搜文件名/频道",
-                  onChange: (e) => setCvSearch(e.target.value),
-                  onKeyDown: (e) => { if (e.key === "Enter") loadCachedVids(cvSearch); },
-                })
-              ),
-              h(
-                "div",
-                { className: "tgv-dllist" },
-                cachedVids.length === 0
-                  ? h("div", { className: "tgv-dlempty" }, "无缓存视频" + (cvSearch ? " · 搜不到" : ""))
-                  : cachedVids.map((v) =>
-                      h(CachedVidRow, {
-                        v, key: v.path, onPlay: playLocal, onVlc: onPlayVlcPath,
-                        onJump: jumpToPost, onDelete: delCached,
-                      })
-                    )
-              ),
-              h(
-                "div",
-                { className: "tgv-dllist" },
-                downloads.length === 0
-                  ? h("div", { className: "tgv-dlempty" }, "暂无下载任务")
-                  : h(
-                      "div",
-                      { className: "tgv-dlgrid" },
-                        downloads
-                          .filter((t) =>
-                            dlFilter === "all"
-                              ? true
-                              : dlFilter === "active"
-                                ? t.status === "downloading" || t.status === "queued"
-                                : dlFilter === "error"
-                                  ? t.status === "error"
-                                  : t.status === "done")
-                          .map((t) =>
-                        h(DlRow, {
-                          t,
-                          key: t.id,
-                          title: (dialogs.find((d) => d.id === t.chat) || {}).title,
-                          topicTitle: t.topic_title,
-                          onPlay: playLocal,
-                          onRetry: retryTask,
-                          onPlayVlc: onPlayVlcPath,
-                          onJump: jumpToPost,
-                          onDelete: onDeleteTask,
-                        })
-                      )
-                    ),
-                (() => {
-                  const extra = cachedVideos.filter(
-                    (cv) => !downloads.some((d) => d.chat === cv.chat && d.mid === cv.mid && d.status === "done")
-                  );
-                  if (!extra.length) return null;
-                  return [
-                    h("div", { className: "tgv-dlsection", key: "cached-h" }, "本地缓存（视频） · " + extra.length + " 个"),
+              dlTab === "cv"
+                ? h(
+                    "div",
+                    { className: "tgv-dldirrow" },
+                    h("span", { className: "tgv-dllabel" }, "搜索"),
+                    h("input", {
+                      className: "tgv-dlsearch", style: { flex: 1 }, value: cvSearch,
+                      placeholder: "搜文件名/频道",
+                      onChange: (e) => setCvSearch(e.target.value),
+                      onKeyDown: (e) => { if (e.key === "Enter") loadCachedVids(cvSearch); },
+                    })
+                  )
+                : null,
+              dlTab === "cv"
+                ? h(
+                    "div",
+                    { className: "tgv-dldirrow" },
+                    h("span", { className: "tgv-dllabel" }, "缓存"),
                     h(
-                      "div",
-                      { className: "tgv-dlgrid", key: "cached-g" },
-                      extra.map((cv) =>
-                        h(DlRow, {
-                          t: { ...cv, id: "cache_" + cv.chat + "_" + cv.mid, status: "done" },
-                          key: "cache_" + cv.chat + "_" + cv.mid,
-                          title: (dialogs.find((d) => d.id === cv.chat) || {}).title,
-                          onPlay: playLocal,
-                          onPlayVlc: onPlayVlcPath,
-                          onJump: jumpToPost,
-                          onDelete: onDeleteCached,
-                          cachedOnly: true,
-                        })
-                      )
+                      "span",
+                      { className: "tgv-dlmeta", style: { flex: 1, margin: 0 } },
+                      cacheStats
+                        ? "流 " + gb(cacheStats.streams.bytes) + "GB(" + cacheStats.streams.count +
+                          " 条) · 缩略 " + mb(cacheStats.thumbs.bytes) + "MB · 镜像 " + mb(cacheStats.mirror.bytes) +
+                          "MB · 上限 " + gb(cacheStats.capBytes) + "GB"
+                        : ""
                     ),
-                  ];
-                })()
+                    h("button", { className: "tgv-dlact", onClick: cleanLru }, "清理超上限"),
+                    h("button", { className: "tgv-dlact", onClick: cleanAll }, "清流缓存")
+                  )
+                : null,
+              /* 唯一滚动区：两页签互斥渲染，全面板仅此一个 .tgv-dllist（flex:1 overflow-y:auto） */
+              h(
+                "div",
+                { className: "tgv-dllist" },
+                dlTab === "dl"
+                  ? (downloads.length === 0
+                      ? h("div", { className: "tgv-dlempty" }, "暂无下载任务")
+                      : h(
+                          "div",
+                          { className: "tgv-dlgrid" },
+                          downloads
+                            .filter((t) =>
+                              dlFilter === "all"
+                                ? true
+                                : dlFilter === "active"
+                                  ? t.status === "downloading" || t.status === "queued"
+                                  : dlFilter === "error"
+                                    ? t.status === "error"
+                                    : t.status === "done")
+                            .map((t) =>
+                          h(DlRow, {
+                            t,
+                            key: t.id,
+                            title: (dialogs.find((d) => d.id === t.chat) || {}).title,
+                            topicTitle: t.topic_title,
+                            onPlay: playLocal,
+                            onRetry: retryTask,
+                            onPlayVlc: onPlayVlcPath,
+                            onJump: jumpToPost,
+                            onDelete: onDeleteTask,
+                          })
+                        )
+                      ))
+                  : [
+                      cachedVids.length === 0
+                        ? h("div", { className: "tgv-dlempty", key: "cv-empty" }, "无缓存视频" + (cvSearch ? " · 搜不到" : ""))
+                        : cachedVids.map((v) =>
+                            h(CachedVidRow, {
+                              v, key: v.path, onPlay: playLocal, onVlc: onPlayVlcPath,
+                              onJump: jumpToPost, onDelete: delCached,
+                            })
+                          ),
+                      (() => {
+                        /* 数据收敛：/cached-videos 里既不在下载任务、也不在上方 bulk
+                           列表的（根缓存/流缓存来源）才在此出现——每条缓存只展示一次 */
+                        const seen = new Set(
+                          cachedVids
+                            .map((v) => (v.chat != null && v.mid != null ? v.chat + ":" + v.mid : null))
+                            .filter(Boolean)
+                        );
+                        const extra = cachedVideos.filter((cv) => {
+                          if (downloads.some((d) => d.chat === cv.chat && d.mid === cv.mid && d.status === "done")) return false;
+                          const k = cv.chat != null && cv.mid != null ? cv.chat + ":" + cv.mid : null;
+                          return !(k && seen.has(k));
+                        });
+                        if (!extra.length) return null;
+                        return [
+                          h("div", {
+                            className: "tgv-dlsection", key: "cached-h",
+                            title: "根缓存与流缓存中的视频，不在上方 bulk 归档列表里",
+                          }, "其他本地缓存 · " + extra.length + " 个"),
+                          h(
+                            "div",
+                            { className: "tgv-dlgrid", key: "cached-g" },
+                            extra.map((cv) =>
+                              h(DlRow, {
+                                t: { ...cv, id: "cache_" + cv.chat + "_" + cv.mid, status: "done" },
+                                key: "cache_" + cv.chat + "_" + cv.mid,
+                                title: (dialogs.find((d) => d.id === cv.chat) || {}).title,
+                                onPlay: playLocal,
+                                onPlayVlc: onPlayVlcPath,
+                                onJump: jumpToPost,
+                                onDelete: onDeleteCached,
+                                cachedOnly: true,
+                              })
+                            )
+                          ),
+                        ];
+                      })(),
+                    ]
               )
             )
           : null,
