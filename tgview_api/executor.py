@@ -1053,41 +1053,48 @@ class QueueExecutor:
         return _sanitize(line or "媒体帖", 80)
 
     async def _drain_scope(self, ctx, qid, cid, scope, folder, client, peer, *, phase=None):
-        """排水：推导积压 → 批量取消息对象 → 双 lane（图/视频）人肉节奏下载。"""
+        """排水：推导积压（镜像 − 磁盘）→ 双 lane（图/视频）人肉节奏下载。
+
+        lane 先启动、阻塞等队列；批量取消息循环边取边喂——取与下交错，
+        消掉"先全取再下"的假死窗口。drain_pending 开局即落盘真实积压
+        （UI 不再显示 0），unit_done 逐单元递减；每批刷一次心跳——
+        死表不会在长取消息阶段误杀。
+        """
         if phase:
             self.journal.set_phase(qid, phase)
         missing = self._missing_media(cid, _mirror_key(scope), folder)
         img_q = asyncio.Queue()
         vid_q = asyncio.Queue()
         vm = self.journal.video_min()
-        for i in range(0, len(missing), 100):
-            if ctx.stop_now():
-                break
-            batch = missing[i:i + 100]
-            ids = [mid for mid, _ in batch]
-            msgs = await self._guarded(
-                lambda ids=ids: client.get_messages(peer, ids=ids))
-            for (mid, base), m in zip(batch, msgs or []):
-                if m is None:
-                    self.journal.bump(qid, "skipped")
-                    continue
-                kind, dur = _classify(m)
-                if kind == "img":
-                    img_q.put_nowait((m, base))
-                elif kind == "vid":
-                    if dur is None or dur <= vm:
-                        self.journal.bump(qid, "skipped")
-                        self._log("[%s] 视频 %ss 低于门槛 %ss，跳过" % (mid, dur, vm))
-                    else:
-                        vid_q.put_nowait((m, base))
-            if i + 100 < len(missing):
-                await self._pace(ctx, 0.3, 0.8)
-        self.journal.touch(qid, drain_pending=img_q.qsize() + vid_q.qsize())
         lanes = [
             asyncio.ensure_future(self._lane(ctx, qid, img_q, False, client)),
             asyncio.ensure_future(self._lane(ctx, qid, vid_q, True, client)),
         ]
         try:
+            self.journal.touch(qid, drain_pending=len(missing))
+            for i in range(0, len(missing), 100):
+                if ctx.stop_now():
+                    break
+                self.journal.touch(qid)  # 每批刷心跳：长取消息阶段死表不误杀
+                batch = missing[i:i + 100]
+                ids = [mid for mid, _ in batch]
+                msgs = await self._guarded(
+                    lambda ids=ids: client.get_messages(peer, ids=ids))
+                for (mid, base), m in zip(batch, msgs or []):
+                    if m is None:
+                        self.journal.unit_done(qid, None, skipped=True)
+                        continue
+                    kind, dur = _classify(m)
+                    if kind == "img":
+                        img_q.put_nowait((m, base))
+                    elif kind == "vid":
+                        if dur is None or dur <= vm:
+                            self.journal.unit_done(qid, None, skipped=True)
+                            self._log("[%s] 视频 %ss 低于门槛 %ss，跳过" % (mid, dur, vm))
+                        else:
+                            vid_q.put_nowait((m, base))
+                if i + 100 < len(missing):
+                    await self._pace(ctx, 0.3, 0.8)
             img_q.put_nowait((None, None))
             vid_q.put_nowait((None, None))
             if ctx.stop_now():
