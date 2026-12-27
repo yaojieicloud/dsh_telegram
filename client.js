@@ -22,7 +22,18 @@ window.__ModuleLoader__.load({
     const LS_KEY = "dsh-tgview-state";
     const DLG_CACHE_KEY = "tgv_dialogs_v1"; // 会话列表本地快照:面板秒开,后台 RPC 再覆盖
     const FOLD_CACHE_KEY = "tgv_folders_v1";
-    const READ_KEY = "dsh-tgview-read-v1"; // 已读水位本地存储(不同步 TG 服务器)
+    const READ_KEY = "dsh-tgview-read-v2"; // 已读水位本地存储(不同步 TG 服务器);v2=清空旧记录
+
+    /* 一次性清理历史已读状态:抹掉所有已读水位(绿勾全部复位),
+       只清 read 状态本身,不碰会话快照/消息缓存等其他数据;后续滚动照常记录 */
+    try {
+      if (!localStorage.getItem("dsh-tgview-read-cleaned-v4")) {
+        Object.keys(localStorage)
+          .filter((k) => k.indexOf("dsh-tgview-read-") === 0)
+          .forEach((k) => localStorage.removeItem(k));
+        localStorage.setItem("dsh-tgview-read-cleaned-v3", "1");
+      }
+    } catch (e) {}
 
     /* 模块级 store：面板卸载重挂不丢；localStorage 存跨刷新的部分 */
     const MEM = { folder: "all", chatId: null, msgs: {}, topicMode: "h", listCollapsed: false, dlDir: "", recentDirs: [], urlCache: {}, linkCache: {}, read: {} };
@@ -39,6 +50,33 @@ window.__ModuleLoader__.load({
       const rd = JSON.parse(localStorage.getItem(READ_KEY) || "{}");
       if (rd && typeof rd === "object") MEM.read = rd;
     } catch (e) {}
+    /* 滚动位置与每频道最后话题:切回会话时恢复"我在哪";跨刷新保留 */
+    const SCROLL_KEY = "dsh-tgview-scrollpos-v1";
+    const LASTTOPIC_KEY = "dsh-tgview-lasttopic-v1";
+    try {
+      const sp = JSON.parse(localStorage.getItem(SCROLL_KEY) || "{}");
+      if (sp && typeof sp === "object") MEM.scrollPos = sp;
+    } catch (e) {
+      MEM.scrollPos = {};
+    }
+    try {
+      const lt = JSON.parse(localStorage.getItem(LASTTOPIC_KEY) || "{}");
+      if (lt && typeof lt === "object") MEM.lastTopic = lt;
+    } catch (e) {
+      MEM.lastTopic = {};
+    }
+    if (!MEM.scrollPos) MEM.scrollPos = {};
+    if (!MEM.lastTopic) MEM.lastTopic = {};
+    const persistScrollPos = () => {
+      try {
+        localStorage.setItem(SCROLL_KEY, JSON.stringify(MEM.scrollPos));
+      } catch (e) {}
+    };
+    const persistLastTopic = () => {
+      try {
+        localStorage.setItem(LASTTOPIC_KEY, JSON.stringify(MEM.lastTopic));
+      } catch (e) {}
+    };
     const persist = () => {
       try {
         localStorage.setItem(
@@ -94,6 +132,7 @@ window.__ModuleLoader__.load({
       settings: '<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
       external: '<rect x="4" y="10" width="10" height="10" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M10 4h10v10M20 4l-8 8" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
       close: '<path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+      hdd: '<rect x="3" y="4" width="18" height="7" rx="2" stroke="currentColor" stroke-width="1.8" fill="none"/><rect x="3" y="13" width="18" height="7" rx="2" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="7" cy="7.5" r="1.1" fill="currentColor"/><circle cx="7" cy="16.5" r="1.1" fill="currentColor"/>',
     };
     const ic = (name, size = 18, color = null) =>
       h("span", {
@@ -123,15 +162,73 @@ window.__ModuleLoader__.load({
       .tgv-dltitle { font-size: 16px; font-weight: 700; color: var(--dsw-alias-label-primary, #f5f5f5); }
       .tgv-dlcount { font-size: 12px; color: var(--dsw-alias-label-secondary, #708499); }
       .tgv-dlgrow { flex: 1; }
+      .tgv-bbadge { flex: none; font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 4px; background: rgba(240, 83, 83, 0.16); color: #f05353; margin-left: 6px; vertical-align: middle; white-space: nowrap; }
+      .tgv-tcache { margin-left: 6px; font-size: 10px; color: var(--dsw-alias-state-success-primary, #5fb46a); flex: none; }
+      .tgv-tcache.off { color: var(--dsw-alias-label-tertiary, #5c6672); }
+      .tgv-xbtn { flex: none; width: 26px; height: 26px; border-radius: 6px; background: transparent; border: none; color: var(--dsw-alias-label-secondary, #708499); font-size: 14px; line-height: 26px; cursor: pointer; padding: 0; }
+      .tgv-xbtn:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+      .tgv-ctxmenu { position: fixed; z-index: 90; min-width: 168px; background: var(--dsw-alias-bg-layer-2, #222e3a); border: 1px solid var(--dsw-alias-border-l1, #101921); border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4); }
+      .tgv-ctxitem { padding: 7px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; color: var(--dsw-alias-label-primary, #f5f5f5); }
+      .tgv-ctxitem:hover { background: rgba(255, 255, 255, 0.08); }
+      .tgv-ctxitem.dis { color: var(--dsw-alias-label-tertiary, #5c6672); cursor: default; }
+      .tgv-ctxitem.dis:hover { background: transparent; }
+      .tgv-qdrawer { position: absolute; top: 0; right: 0; bottom: 0; width: 360px; background: var(--dsw-alias-bg-layer-1, #17212b); border-left: 1px solid var(--dsw-alias-border-l1, #101921); display: flex; flex-direction: column; z-index: 8; }
+      .tgv-qhead { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1, #101921); flex: none; }
+      .tgv-qstate { font-size: 11px; padding: 2px 8px; border-radius: 10px; white-space: nowrap; }
+      .tgv-qstate.run { background: rgba(95, 180, 106, 0.16); color: #5fb46a; }
+      .tgv-qstate.pause { background: rgba(230, 162, 60, 0.16); color: #e6a23c; }
+      .tgv-qstate.stop { background: rgba(140, 150, 160, 0.16); color: #8c96a0; }
+      .tgv-qstate.stall { background: rgba(240, 83, 83, 0.16); color: #f05353; }
+      .tgv-qbtn { padding: 4px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1, #101921); background: transparent; color: var(--dsw-alias-label-primary, #f5f5f5); font-size: 12px; cursor: pointer; }
+      .tgv-qbtn:hover { background: rgba(255, 255, 255, 0.08); }
+      .tgv-qlist { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+      .tgv-qitem { border: 1px solid var(--dsw-alias-border-l1, #101921); border-radius: 8px; padding: 8px 10px; background: var(--dsw-alias-bg-layer-2, #1c2733); }
+      .tgv-qrow1 { display: flex; align-items: center; gap: 6px; }
+      .tgv-qdot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+      .tgv-qdot.pending { background: #8c96a0; }
+      .tgv-qdot.running { background: #4a9eff; }
+      .tgv-qdot.done { background: #5fb46a; }
+      .tgv-qdot.failed { background: #f05353; }
+      .tgv-qdot.cancelled { background: #5c6672; }
+      .tgv-qdot.skipped { background: #d9a13f; }
+      .tgv-qt { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .tgv-qscope { font-size: 11px; color: var(--dsw-alias-label-secondary, #708499); white-space: nowrap; }
+      .tgv-qprog { font-size: 11px; color: var(--dsw-alias-label-secondary, #708499); margin-top: 4px; }
+      .tgv-qerr { font-size: 11px; color: #f05353; margin-top: 4px; }
+      .tgv-qacts { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; align-items: center; }
+      .tgv-qacts { justify-content: flex-end; gap: 4px; margin-top: 8px; }
+      .tgv-qact { padding: 3px 9px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1, #101921); background: transparent; color: var(--dsw-alias-label-secondary, #708499); font-size: 11px; cursor: pointer; }
+      .tgv-qact:hover { background: rgba(255, 255, 255, 0.08); color: #f5f5f5; }
+      .tgv-qact.danger:hover { color: #f05353; border-color: rgba(240, 83, 83, 0.4); }
+      .tgv-qset { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+      .tgv-qset input { width: 56px; background: transparent; color: inherit; border: 1px solid var(--dsw-alias-border-l1, #101921); border-radius: 4px; padding: 2px 6px; }
+      .tgv-qlog { flex: none; height: 150px; overflow-y: auto; padding: 6px 10px; font-family: Consolas, monospace; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-secondary, #708499); border-top: 1px solid var(--dsw-alias-border-l1, #101921); background: rgba(0, 0, 0, 0.18); }
+      .tgv-qlog div { white-space: pre-wrap; word-break: break-all; }
+      .tgv-qfoot { padding: 8px 12px; border-top: 1px solid var(--dsw-alias-border-l1, #101921); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; flex: none; }
+      .tgv-chipsf { display: flex; gap: 6px; padding: 0 12px 8px; flex-wrap: wrap; }
+      .tgv-chipf { padding: 3px 10px; border-radius: 12px; border: 1px solid var(--dsw-alias-border-l1, #101921); font-size: 12px; cursor: pointer; color: var(--dsw-alias-label-secondary, #708499); }
+      .tgv-chipf.on { background: rgba(74, 158, 255, 0.16); color: #4a9eff; border-color: rgba(74, 158, 255, 0.4); }
+      .tgv-dlsearch { width: 150px; background: transparent; color: inherit; border: 1px solid var(--dsw-alias-border-l1, #101921); border-radius: 6px; padding: 3px 8px; font-size: 12px; }
       .tgv-dldirrow { display: flex; gap: 8px; align-items: center; padding: 0 16px 10px; }
       .tgv-dllabel { font-size: 12px; color: var(--dsw-alias-label-secondary, #708499); flex: none; }
       .tgv-dldir { flex: 1; min-width: 0; background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #22303c); border-radius: 8px; color: var(--dsw-alias-label-primary, #f5f5f5); padding: 7px 10px; font-size: 13px; outline: none; }
       .tgv-dldir:focus { border-color: var(--dsw-alias-brand-primary, #2aabee); }
       .tgv-dlrecents { display: flex; gap: 6px; padding: 0 16px 10px; flex-wrap: wrap; }
-      .tgv-dllist { flex: 1; overflow-y: auto; padding: 4px 16px 16px; display: flex; flex-direction: column; gap: 8px; }
-      .tgv-dlrow { background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #1b2735); border-radius: 10px; padding: 10px 12px; }
-      .tgv-dlrow1 { display: flex; align-items: center; gap: 8px; }
-      .tgv-dlname { font-size: 13px; color: var(--dsw-alias-label-primary, #f5f5f5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+      .tgv-dllist { flex: 1; overflow-y: auto; padding: 4px 16px 16px; }
+      .tgv-dlgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+      @media (min-width: 1100px) { .tgv-dlgrid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+      @media (min-width: 1600px) { .tgv-dlgrid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+      @media (min-width: 2100px) { .tgv-dlgrid { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+      .tgv-dlsection { margin: 18px 0 10px; font-size: 14px; font-weight: 700; color: var(--dsw-alias-label-primary, #f5f5f5); }
+      .tgv-dlrow { background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #1b2735); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+      .tgv-dlthumbwrap { position: relative; background: #0b141d; aspect-ratio: 16 / 9; flex: none; }
+      .tgv-dlthumb { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 0; object-fit: cover; background: #0b141d; }
+      .tgv-dlthumbwrap .tgv-dlpill { position: absolute; top: 8px; right: 8px; z-index: 2; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+      .tgv-dldur { position: absolute; right: 8px; bottom: 8px; z-index: 2; background: rgba(0,0,0,.65); color: #fff; font-size: 11px; border-radius: 5px; padding: 2px 6px; }
+      .tgv-dlbody { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
+      .tgv-dlinfo { min-width: 0; }
+      .tgv-dlsrc { color: var(--dsw-alias-label-secondary, #708499); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .tgv-dlname { font-size: 13px; line-height: 1.35; color: var(--dsw-alias-label-primary, #f5f5f5); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-all; }
       .tgv-dlpct { font-size: 11px; color: var(--dsw-alias-label-secondary, #708499); flex: none; }
       /* 状态胶囊:语义色固定,任何主题下都可读,不吃主题 bg/brand(你主题的品牌色偏白会白底白字) */
       .tgv-dlpill { flex: none; font-size: 11px; border-radius: 999px; padding: 2px 8px; }
@@ -140,9 +237,9 @@ window.__ModuleLoader__.load({
       .tgv-dlpill.ok { background: #3f9e6e; color: #fff; }
       .tgv-dlpill.err { background: #f05353; color: #fff; }
       .tgv-dlmeta { font-size: 12px; color: var(--dsw-alias-label-secondary, #708499); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .tgv-dlbar { height: 5px; border-radius: 3px; background: var(--dsw-alias-bg-layer-2, #202b36); overflow: hidden; margin-top: 8px; }
+      .tgv-dlbar { height: 6px; border-radius: 3px; background: var(--dsw-alias-bg-layer-2, #202b36); overflow: hidden; margin-top: 10px; }
       .tgv-dlfill { height: 100%; background: var(--dsw-alias-brand-primary, #2aabee); transition: width .3s; }
-      .tgv-dlacts { display: flex; gap: 8px; margin-top: 8px; }
+      .tgv-dlacts { display: flex; gap: 6px; margin-top: auto; padding-top: 10px; flex-wrap: wrap; }
       .tgv-dlact { background: var(--dsw-alias-bg-layer-2, #202b36); border: none; border-radius: 6px; color: var(--dsw-alias-label-primary, #f5f5f5); font-size: 12px; padding: 4px 10px; cursor: pointer; }
       .tgv-dlact:hover { background: var(--dsw-alias-bg-layer-1, #141d27); }
       .tgv-dlact:disabled { opacity: 0.4; cursor: default; }
@@ -154,6 +251,7 @@ window.__ModuleLoader__.load({
       .tgv-rail-item:hover { background: var(--dsw-alias-bg-layer-2, #202b36); }
       .tgv-rail-item .dot { position: absolute; top: 2px; right: 6px; background: #f05353; color: #fff; font-size: 10px; border-radius: 8px; padding: 0 5px; }
       .tgv-rail-item .nm { font-size: 11px; margin-top: 2px; }
+      .tgv-rail-grow { flex: 1 1 auto; }
       .tgv-list { border-right: 1px solid var(--dsw-alias-border-l1, #101921); display: flex; flex-direction: column; min-height: 0; }
       .tgv-search { padding: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #101921); }
       .tgv-search input { width: 100%; background: var(--dsw-alias-bg-layer-1, #0e1621); border: 1px solid var(--dsw-alias-border-l1, #22303c); border-radius: 8px; color: var(--dsw-alias-label-primary, #f5f5f5); padding: 8px 12px; outline: none; }
@@ -183,6 +281,7 @@ window.__ModuleLoader__.load({
       .tgv-lp-load { color: var(--dsw-alias-label-secondary, #708499); font-size: 12px; }
       /* 相册:瀑布流列布局,按原始比例完整显示(竖图竖放、横图横放) */
       .tgv-album { column-gap: 2px; border-radius: 8px; }
+      .tgv-album { content-visibility: auto; contain-intrinsic-size: auto 320px; }
       .tgv-album .cell { break-inside: avoid; margin-bottom: 2px; position: relative; overflow: hidden; cursor: pointer; background: var(--dsw-alias-bg-layer-2, #1a242e); border-radius: 4px; }
       .tgv-album .cell img { width: 100%; height: auto; display: block; }
       .tgv-album .cell .play { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; }
@@ -201,9 +300,15 @@ window.__ModuleLoader__.load({
       .tgv-grow { flex: 1; }
       .tgv-iconbtn { width: 34px; height: 34px; border-radius: 8px; display: flex; align-items: center; justify-content: center; cursor: pointer; color: var(--dsw-alias-label-secondary, #708499); border: none; background: none; }
       .tgv-iconbtn:hover { background: var(--dsw-alias-bg-layer-1, #141d27); color: var(--dsw-alias-label-primary, #f5f5f5); }
-      .tgv-msgs { flex: 1; overflow-y: auto; min-height: 0; padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; }
+      .tgv-msgs { flex: 1; overflow-y: auto; min-height: 0; padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; overflow-anchor: none; }
       .tgv-sep { flex: none; align-self: center; background: var(--dsw-alias-bg-layer-1, rgba(0, 0, 0, 0.35)); border-radius: 10px; padding: 2px 10px; font-size: 11px; color: var(--dsw-alias-label-secondary, #cfdae6); }
-      .tgv-msg { flex: none; width: 100%; background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #1b2735); border-radius: 12px; padding: 8px 10px 6px; }
+      .tgv-oldload { flex: none; align-self: center; margin: 4px 0; padding: 4px 10px; border-radius: 10px; background: var(--dsw-alias-bg-layer-1, rgba(0, 0, 0, 0.3)); color: var(--dsw-alias-label-secondary, #708499); font-size: 12px; }
+      .tgv-msg { flex: none; width: 100%; background: var(--dsw-alias-bg-layer-1, #17212b); border: 1px solid var(--dsw-alias-border-l1, #1b2735); border-radius: 12px; padding: 8px 10px 6px; content-visibility: auto; contain-intrinsic-size: auto 240px; }
+      .tgv-msg { position: relative; }
+      .tgv-cbadge { display: inline-flex; align-items: center; gap: 3px; flex: none; color: #52a8e8; font-size: 11px; }
+      .tgv-cdot { position: absolute; top: 4px; left: 4px; z-index: 3; display: inline-flex; color: #52a8e8; background: rgba(14, 22, 33, 0.72); border-radius: 6px; padding: 2px 3px; pointer-events: none; }
+      .tgv-cpulse { animation: tgv-cpulse 1.2s ease-in-out infinite; }
+      @keyframes tgv-cpulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
       .tgv-meta { display: flex; justify-content: flex-end; gap: 6px; align-items: center; color: var(--dsw-alias-label-secondary, #708499); font-size: 11px; margin-top: 4px; }
       .tgv-read { display: inline-flex; align-items: center; color: #64b04e; }
       .tgv-cap { margin-top: 4px; white-space: pre-wrap; word-break: break-word; }
@@ -293,6 +398,18 @@ window.__ModuleLoader__.load({
     };
     const fmtSize = (b) =>
       !b ? "" : b > 1048576 ? (b / 1048576).toFixed(1) + " MB" : Math.round(b / 1024) + " KB";
+    // 引用块占位标签:有文字用文字,没文字按媒体类型给官方同款占位
+    const quoteKindLabel = (q) => {
+      const mime = q.mime || "";
+      if (mime.startsWith("video/")) return "[视频]";
+      if (mime.startsWith("image/")) return "[图片]";
+      if (mime.startsWith("audio/")) return "[音频]";
+      if (q.kind === "MessageMediaPhoto") return "[图片]";
+      if (q.kind === "MessageMediaVideo") return "[视频]";
+      if (q.kind === "MessageMediaDocument") return "[文件]";
+      if (q.kind === "MessageMediaWebPage") return "[链接]";
+      return "[媒体]";
+    };
     const fmtListTime = (iso) => {
       if (!iso) return "";
       const d = new Date(iso);
@@ -382,7 +499,8 @@ window.__ModuleLoader__.load({
           h(
             "div",
             { className: "tgv-corner" },
-            h("button", { title: "弹出全屏播放", onClick: () => onExpand(m) }, ic("expand", 14, "#fff"))
+            h("button", { title: "弹出全屏播放", onClick: () => onExpand(m) }, ic("expand", 14, "#fff")),
+            h("button", { title: "用 VLC 播放", onClick: () => onPlayVlc(m) }, ic("external", 14, "#fff"))
           ),
           h(
             "div",
@@ -437,6 +555,13 @@ window.__ModuleLoader__.load({
           src: API + "/thumbimg?chat=" + chatId + "&id=" + m.id,
           loading: "lazy",
           alt: "",
+          style: {
+            aspectRatio:
+              m.media && m.media.w && m.media.h
+                ? m.media.w + " / " + m.media.h
+                : "4 / 3",
+            objectFit: "cover",
+          },
           onError: (e) => {
             e.target.style.display = "none";
             const ph = e.target.parentNode.querySelector(".ph");
@@ -464,7 +589,7 @@ window.__ModuleLoader__.load({
     };
 
     /** 相册组合气泡：grouped_id 相同的连续媒体消息拼一张网格（官方版式） */
-    const Album = ({ ms, chatId, dl, onExpand, onDownload, srcOf, prevMsg, onThread, wm }) => {
+    const Album = ({ ms, chatId, dl, onExpand, onDownload, srcOf, prevMsg, onThread, wm, onPlayVlc }) => {
       const n = ms.length;
       const [playingId, setPlayingId] = useState(null);
       const sep =
@@ -500,6 +625,15 @@ window.__ModuleLoader__.load({
                 src: API + "/thumbimg?chat=" + chatId + "&id=" + m.id,
                 loading: "lazy",
                 alt: "",
+                style: {
+                  // 预留宽高比:视口外的懒加载图加载前高度为 0,
+                  // 不预留的话向上 prepend 时 masonry 布局塌陷、滚动补偿失效
+                  aspectRatio:
+                    m.media && m.media.w && m.media.h
+                      ? m.media.w + " / " + m.media.h
+                      : "4 / 3",
+                  objectFit: "cover",
+                },
                 onError: (e) => {
                   e.target.style.display = "none";
                 },
@@ -512,6 +646,15 @@ window.__ModuleLoader__.load({
             : null,
           isVid && !playing && dl[m.id] === "done"
             ? h("span", { className: "tgv-local", title: "已下载，播放走本地缓存" }, ic("check", 12, "#fff"), "本地")
+            : null,
+          // 相册视频格也挂角标:最大化 + VLC(和单视频卡一致),stopPropagation 别触发格子点击
+          isVid
+            ? h(
+                "div",
+                { className: "tgv-corner" },
+                h("button", { title: "弹出全屏播放", onClick: (e) => { e.stopPropagation(); onExpand(m); } }, ic("expand", 14, "#fff")),
+                h("button", { title: "用 VLC 播放", onClick: (e) => { e.stopPropagation(); onPlayVlc(m); } }, ic("external", 14, "#fff"))
+              )
             : null,
           isVid
             ? h(
@@ -667,11 +810,16 @@ window.__ModuleLoader__.load({
       }));
     };
 
-    const MsgBlock = ({ m, prev, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc, onThread, inThread, onExpandIn, onDownloadIn, wm }) => {
+    const MsgBlock = ({ m, prev, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc, onThread, inThread, onExpandIn, onDownloadIn, wm, cached }) => {
       const sep = !prev || new Date(prev.date).toDateString() !== new Date(m.date).toDateString();
       const kind = mediaKind(m);
       const inner = [];
-      if (m.quote) inner.push(h("div", { className: "tgv-quote", key: "q" }, m.quote));
+      if (m.quote) {
+        const q = m.quote;
+        inner.push(
+          h("div", { className: "tgv-quote", key: "q" }, typeof q === "string" ? q : q.text || quoteKindLabel(q))
+        );
+      }
       if (kind === "video") inner.push(h(VideoCard, { m, chatId, dl, dlPath, onDownload, onExpand, onPlayVlc, key: "v" }));
       else if (kind === "image") inner.push(h(PhotoCard, { m, chatId, onPlay: onExpand, key: "p" }));
       else if (kind === "file") inner.push(h(FileCard, { m, dl, onDownload, key: "f" }));
@@ -726,27 +874,32 @@ window.__ModuleLoader__.load({
         React.Fragment,
         { key: m.id },
         sep ? h("div", { className: "tgv-sep" }, fmtSep(m.date)) : null,
-        h("div", { className: "tgv-msg", "data-mid": m.id }, inner)
+        h("div", { className: "tgv-msg", "data-mid": m.id }, cached ? h("span", { className: "tgv-cdot", title: "此帖已缓存到本地" }, ic("hdd", 10)) : null, inner)
       );
     };
 
-    /** 下载任务行 */
-    const DlRow = ({ t, title, onPlay, onRetry, onPlayVlc }) => {
+    /** 下载任务行:缩略图预览 + 来源(频道›小组) + 时长 + 定位帖子 + 删除(回收站) */
+    const DlRow = ({ t, title, topicTitle, onPlay, onRetry, onPlayVlc, onJump, onDelete, cachedOnly }) => {
       const pct = Math.round((t.progress || 0) * 100);
-      const pill =
-        t.status === "done"
+      const pill = cachedOnly
+        ? { c: "ok", s: "缓存 · " + (t.source || "") }
+        : t.status === "done"
           ? { c: "ok", s: "完成" }
           : t.status === "error"
             ? { c: "err", s: "失败" }
             : t.status === "downloading"
-              ? { c: "d", s: "下载中" }
+              ? { c: "d", s: "下载中 " + pct + "%" }
               : { c: "q", s: "排队中" };
+      const src =
+        (title || "会话" + t.chat) +
+        (topicTitle ? " › " + topicTitle : "") +
+        " · #" + t.mid +
+        (t.duration ? " · " + fmtDur(t.duration) : "");
       const meta =
-        (title ? title + " · #" + t.mid : "#" + t.mid) +
         (t.status === "done"
-          ? " · " + fmtSize(t.size)
+          ? fmtSize(t.size)
           : t.status === "downloading"
-            ? " · " + fmtSize(t.done) + " / " + fmtSize(t.total)
+            ? fmtSize(t.done) + " / " + fmtSize(t.total)
             : "") +
         (t.status === "done" && t.path ? " · " + t.path : t.message ? " · " + t.message : "");
       return h(
@@ -754,30 +907,233 @@ window.__ModuleLoader__.load({
         { className: "tgv-dlrow" },
         h(
           "div",
-          { className: "tgv-dlrow1" },
-          h("span", { className: "tgv-dlname", title: t.name }, t.name),
-          t.status === "downloading" ? h("span", { className: "tgv-dlpct" }, pct + "%") : null,
-          h("span", { className: "tgv-dlpill " + pill.c }, pill.s)
+          { className: "tgv-dlthumbwrap" },
+          h("img", {
+            className: "tgv-dlthumb",
+            src: API + "/thumbimg?chat=" + t.chat + "&id=" + t.mid,
+            loading: "lazy",
+            alt: "",
+            onError: (e) => {
+              e.target.style.display = "none";
+            },
+          }),
+          h("span", { className: "tgv-dlpill " + pill.c }, pill.s),
+          t.duration ? h("span", { className: "tgv-dldur" }, fmtDur(t.duration)) : null
         ),
-        h("div", { className: "tgv-dlmeta", title: t.path || t.message }, meta),
-        t.status === "downloading" || t.status === "queued"
-          ? h("div", { className: "tgv-dlbar" }, h("div", { className: "tgv-dlfill", style: { width: pct + "%" } }))
-          : null,
-        t.status === "done" || t.status === "error"
-          ? h(
-              "div",
-              { className: "tgv-dlacts" },
-              t.status === "done" ? h("button", { className: "tgv-dlact", onClick: () => onPlay(t) }, "播放") : null,
-              t.status === "done" && t.path
-                ? h("button", { className: "tgv-dlact", onClick: () => onPlayVlc(t.path) }, "VLC")
-                : null,
-              t.status === "error" ? h("button", { className: "tgv-dlact", onClick: () => onRetry(t) }, "重试") : null
-            )
-          : null
+        h(
+          "div",
+          { className: "tgv-dlbody" },
+          h(
+            "div",
+            { className: "tgv-dlinfo" },
+            h("div", { className: "tgv-dlname", title: t.name }, t.name),
+            h("div", { className: "tgv-dlsrc", title: src }, src)
+          ),
+          meta
+            ? h("div", { className: "tgv-dlmeta", title: t.path || t.message }, meta)
+            : null,
+          t.status === "downloading" || t.status === "queued"
+            ? h("div", { className: "tgv-dlbar" }, h("div", { className: "tgv-dlfill", style: { width: pct + "%" } }))
+            : null,
+          h(
+            "div",
+            { className: "tgv-dlacts" },
+            t.status === "done" ? h("button", { className: "tgv-dlact", onClick: () => onPlay(t) }, "播放") : null,
+            t.status === "done" && t.path
+              ? h("button", { className: "tgv-dlact", onClick: () => onPlayVlc(t.path) }, "VLC")
+              : null,
+            t.status === "error" ? h("button", { className: "tgv-dlact", onClick: () => onRetry(t) }, "重试") : null,
+            h("button", { className: "tgv-dlact", title: "跳到这条帖子", onClick: () => onJump(t) }, "定位"),
+            h("button", { className: "tgv-dlact", title: cachedOnly ? "删缓存文件(进回收站)" : "删任务与文件(进回收站)", onClick: () => onDelete(t) }, "删除")
+          )
+        )
       );
     };
 
     /* ---------------- 主页面 ---------------- */
+
+    const QueueItem = ({ it, act, onReorder }) => {
+      const prog = it.progress || {};
+      const pending = it.status === "pending";
+      const scope = it.topic ? "分组 #" + it.topic : "主消息流 + 全部分组";
+      const totalTxt = it.total_posts
+        ? String(it.total_posts)
+        : it.status === "running" || it.status === "pending" ? "统计中" : "—";
+      const postsN =
+        (it.base_imgs || 0) + (it.base_texts || 0) + (prog.texts || 0) + (prog.imgs || 0);
+      const vidsN = (it.base_vids || 0) + (prog.vids || 0);
+      const countTxt =
+        it.base_imgs === undefined
+          ? "已缓存 " + ((it.base_cached || 0) + (prog.posts || 0)) + " / 总 " + totalTxt
+          : "帖 " + postsN + " · 视频 " + vidsN + " / 总 " + totalTxt;
+      const parts = [
+        prog.pages ? "页" + prog.pages : null,
+        prog.imgs ? "图" + prog.imgs : null,
+        prog.vids ? "视频" + prog.vids : null,
+        prog.skipped ? "跳过" + prog.skipped : null,
+        prog.errors ? "错" + prog.errors : null,
+      ].filter(Boolean);
+      // 水位/游标：记录的位置看得见（heads=已缓存到的最新消息；cursors=续扫点）
+      const scopeKey = it.topic ? "topic" + it.topic : "main";
+      const head = (prog.heads || {})[scopeKey];
+      const cursor = (prog.cursors || {})[scopeKey];
+      const markTxt = head ? "水位 #" + head : cursor ? "续扫点 #" + cursor : null;
+      const finished =
+        it.status === "failed" || it.status === "cancelled" ||
+        it.status === "done" || it.status === "skipped";
+      return h(
+        "div",
+        {
+          className: "tgv-qitem",
+          draggable: pending,
+          onDragStart: (e) => e.dataTransfer.setData("text/plain", it.id),
+          onDragOver: (e) => { if (pending) e.preventDefault(); },
+          onDrop: (e) => { e.preventDefault(); onReorder(e.dataTransfer.getData("text/plain"), it.id); },
+        },
+        h(
+          "div",
+          { className: "tgv-qrow1" },
+          h("span", { className: "tgv-qdot " + it.status }),
+          h("span", { className: "tgv-qt", title: it.title }, it.title),
+          h("div", { className: "tgv-grow" }),
+          h(
+            "div",
+            { style: { textAlign: "right", flex: "none" } },
+            h("div", { className: "tgv-qscope" }, scope),
+            h("div", { className: "tgv-qscope" }, countTxt),
+            markTxt ? h("div", { className: "tgv-qscope", title: "下次执行从这里接着走，不重头" }, markTxt) : null
+          )
+        ),
+        parts.length ? h("div", { className: "tgv-qprog" }, parts.join(" · ")) : null,
+        it.error ? h("div", { className: "tgv-qerr" }, it.error) : null,
+        h(
+          "div",
+          { className: "tgv-qacts" },
+          pending || it.status === "running"
+            ? h("button", { className: "tgv-qact", onClick: () => act("cancel", it.id) }, "取消")
+            : null,
+          finished
+            ? h("button", {
+                className: "tgv-qact",
+                title: "保留水位：只补新消息、接着没走完的扫",
+                onClick: () => act("retry", it.id),
+              }, "重试")
+            : null,
+          finished
+            ? h("button", {
+                className: "tgv-qact",
+                title: "清水位从头全量重扫",
+                onClick: () => act("rescan", it.id),
+              }, "重新扫")
+            : null,
+          h("button", { className: "tgv-qact danger", onClick: () => act("remove", it.id) }, "删除")
+        )
+      );
+    };
+
+    const CachedVidRow = ({ v, onPlay, onVlc, onJump, onDelete }) => {
+      const d = new Date(v.mtime * 1000);
+      const meta =
+        (v.title || "") + " · " + fmtSize(v.size) + " · " + (d.getMonth() + 1) + "/" + d.getDate();
+      return h(
+        "div",
+        { className: "tgv-dlrow" },
+        h(
+          "div",
+          { className: "tgv-dlthumbwrap" },
+          h("span", { className: "tgv-dlpill ok" }, "缓存")
+        ),
+        h(
+          "div",
+          { className: "tgv-dlbody" },
+          h(
+            "div",
+            { className: "tgv-dlinfo" },
+            h("div", { className: "tgv-dlname", title: v.name }, v.name),
+            h("div", { className: "tgv-dlsrc", title: meta }, meta)
+          ),
+          h(
+            "div",
+            { className: "tgv-dlacts" },
+            h("button", { className: "tgv-dlact", onClick: () => onPlay(v) }, "播放"),
+            h("button", { className: "tgv-dlact", onClick: () => onVlc(v.path) }, "VLC"),
+            v.chat && v.mid
+              ? h("button", { className: "tgv-dlact", title: "跳到这条帖子", onClick: () => onJump({ chat: v.chat, mid: v.mid }) }, "定位")
+              : null,
+            h("button", { className: "tgv-dlact", title: "移入回收站", onClick: () => onDelete(v) }, "删除")
+          )
+        )
+      );
+    };
+
+    const QueueDrawer = ({ snap, onClose, act, onReorder }) => {
+      const items = (snap && snap.items) || [];
+      const st = (snap && snap.state) || "stopped";
+      const logRef = useRef(null);
+      const logLen = ((snap && snap.log) || []).length;
+      useEffect(() => {
+        const el = logRef.current;
+        if (el) el.scrollTop = el.scrollHeight;
+      }, [logLen]);
+      const hbAll = items.reduce((m, it) => Math.max(m, (it.progress || {}).hb || 0), 0);
+      const age = hbAll ? Math.round(Date.now() / 1000 - hbAll) : null;
+      const stall = st === "running" && age !== null && age > 60;
+      const stateCls = st === "running" ? (stall ? "stall" : "run") : st === "paused" ? "pause" : "stop";
+      const stateTxt =
+        st === "running" ? (stall ? "停滞 · 心跳 " + age + "s" : "运行中 · 心跳 " + (age === null ? "?" : age + "s"))
+        : st === "paused" ? "暂停" : "停止";
+      return h(
+        "div",
+        { className: "tgv-qdrawer" },
+        h(
+          "div",
+          { className: "tgv-qhead" },
+          h("span", { className: "tgv-qstate " + stateCls }, stateTxt),
+          h("div", { className: "tgv-grow" }),
+          st !== "running" ? h("button", { className: "tgv-qbtn", onClick: () => act("start") }, "启动") : null,
+          st === "running" ? h("button", { className: "tgv-qbtn", onClick: () => act("pause") }, "暂停") : null,
+          st === "paused" ? h("button", { className: "tgv-qbtn", onClick: () => act("start") }, "继续") : null,
+          st !== "stopped" ? h("button", { className: "tgv-qbtn", onClick: () => act("stop") }, "停止") : null,
+          h("button", { className: "tgv-xbtn", title: "关闭", onClick: onClose }, "✕")
+        ),
+        h(
+          "div",
+          { className: "tgv-qlist" },
+          items.length === 0
+            ? h("div", { className: "tgv-dlempty" }, "队列为空 · 右键频道或分组加入")
+            : items.map((it) => h(QueueItem, { it, key: it.id, act, onReorder }))
+        ),
+        h(
+          "div",
+          { className: "tgv-qlog", ref: logRef },
+          ((snap && snap.log) || []).map((l, i) => h("div", { key: i }, l))
+        ),
+        h(
+          "div",
+          { className: "tgv-qfoot" },
+          h("button", { className: "tgv-qbtn", title: "只清列表里已完成的条目，不删文件", onClick: () => act("clear_done") }, "清已完成条目"),
+          h("button", { className: "tgv-qbtn", title: "逐个校验盘上已有视频的完整性，验不过的坏文件删掉", onClick: () => act("scan") }, "完整性体检"),
+          h(
+            "span",
+            { className: "tgv-qset" },
+            h("span", { className: "tgv-qscope" }, "视频门槛"),
+            h("input", {
+              key: "vm-" + (((snap && snap.settings) || {}).video_min || 600),
+              type: "number", min: 0, step: 60,
+              defaultValue: ((snap && snap.settings) || {}).video_min || 600,
+              onBlur: (e) => act("video_min", null, e.target.value),
+            }),
+            h("span", { className: "tgv-qscope" }, "s")
+          ),
+          h(
+            "span",
+            { className: "tgv-qscope" },
+            "已用缓存 " + (((snap && snap.cache_gb) || 0)) + " GB"
+          )
+        )
+      );
+    };
+
     const Page = () => {
       const [folders, setFolders] = useState(() => {
         try {
@@ -816,7 +1172,16 @@ window.__ModuleLoader__.load({
         persist();
       };
       const [downloads, setDownloads] = useState([]);
+      const [cachedVideos, setCachedVideos] = useState([]);
       const [showDl, setShowDl] = useState(false);
+      const [queueOpen, setQueueOpen] = useState(false);
+      const [qSnap, setQSnap] = useState(null);
+      const [ctxMenu, setCtxMenu] = useState(null);
+      const [dlFilter, setDlFilter] = useState("all");
+      const [cachedVids, setCachedVids] = useState([]);
+      const [cvSearch, setCvSearch] = useState("");
+      const [bulkStats, setBulkStats] = useState({});
+      const [cachedMids, setCachedMids] = useState(() => new Set());
       const [dlDir, setDlDirState] = useState(MEM.dlDir || DEFAULT_DL);
       const [recentDirs, setRecentDirs] = useState(MEM.recentDirs || []);
       const setDlDir = (v) => {
@@ -827,6 +1192,45 @@ window.__ModuleLoader__.load({
       const refreshDownloads = useCallback(() => {
         getJson("/downloads").then(setDownloads).catch(() => {});
       }, []);
+      const refreshCachedVideos = useCallback(() => {
+        getJson("/cached-videos").then(setCachedVideos).catch(() => {});
+      }, []);
+      useEffect(() => {
+        if (showDl) refreshCachedVideos();
+      }, [showDl, refreshCachedVideos]);
+      const loadCachedVids = (name) => {
+        getJson("/cachedvids?name=" + encodeURIComponent(name || "")).then(setCachedVids).catch(() => {});
+      };
+      useEffect(() => {
+        if (showDl) loadCachedVids(cvSearch);
+        // eslint-disable-next-line
+      }, [showDl]);
+      useEffect(() => {
+        const t = setTimeout(() => loadCachedVids(cvSearch), 400);
+        return () => clearTimeout(t);
+      }, [cvSearch]);
+      useEffect(() => {
+        const close = () => setCtxMenu(null);
+        const onOverlay = (e) => {
+          const w = e.detail && e.detail.what;
+          if (w === "dl") setShowDl(true);
+          if (w === "queue") setQueueOpen(true);
+        };
+        window.addEventListener("click", close);
+        window.addEventListener("tgv-overlay", onOverlay);
+        return () => {
+          window.removeEventListener("click", close);
+          window.removeEventListener("tgv-overlay", onOverlay);
+        };
+      }, []);
+      useEffect(() => {
+        if (!queueOpen) return undefined;
+        let on = true;
+        const tick = () => getJson("/queue").then((s) => on && setQSnap(s)).catch(() => {});
+        tick();
+        const t = setInterval(tick, 2000);
+        return () => { on = false; clearInterval(t); };
+      }, [queueOpen]);
       useEffect(() => {
         refreshDownloads();
         const t = setInterval(refreshDownloads, 4000);
@@ -861,7 +1265,35 @@ window.__ModuleLoader__.load({
       const hasMoreRef = useRef(true); // 还有更旧的历史可拉(滚到顶部触发)
       const loadingOlderRef = useRef(false); // 向上无限滚防重入
       const coversDoneRef = useRef({}); // key -> true:该会话/话题的"补拉到已读位置"已完成或无需补
-      const [scrollPos, setScrollPos] = useState({ up: false, down: false }); // 回顶/回底按钮可见性
+      const jumpingRef = useRef(false); // 跳转中:按钮触发的滚动路过内容不标已读
+      const jumpTimerRef = useRef(0);
+    const compensateRef = useRef(null); // {oldTop, oldH}: 向上插入旧消息后待补偿的滚动位置
+    const jumpRef = useRef(null); // {key, mid}: 下载面板"定位"待锚定的帖子
+    const jumpEnsuredRef = useRef(null); // 跳转补拉去重:key:mid
+    const manualScrollRef = useRef(false); // 补偿窗口内用户手动滚过就停止拽回
+    const lastDbgRef = useRef(0);
+    // 滚动探针:指标送桥接 /__dbg 落盘,验证滚动行为用数据不用截图
+    const dbg = (ev, extra) => {
+      try {
+        const el = msgsRef.current;
+        fetch("http://127.0.0.1:35999/__dbg", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ev,
+            key: activeKeyRef.current,
+            top: el ? Math.round(el.scrollTop) : -1,
+            sh: el ? Math.round(el.scrollHeight) : -1,
+            t: Date.now(),
+            ...(extra || {}),
+          }),
+        }).catch(() => {});
+      } catch {}
+    };
+      const posTimerRef = useRef(null); // 滚动位置持久化去抖
+      const sentinelRef = useRef(null); // 顶部哨兵:官方 IntersectionObserver 同款触发源
+    const [scrollPos, setScrollPos] = useState({ up: false, down: false }); // 回顶/回底按钮可见性
+    const [olderLoading, setOlderLoading] = useState(false); // 顶部"加载更早"指示器
       const [readVer, setReadVer] = useState(0); // 已读水位变化后 bump 触发角标重渲染(节流,不逐条刷)
       const readBumpRef = useRef(0);
       const notifyRead = useCallback(() => {
@@ -876,7 +1308,7 @@ window.__ModuleLoader__.load({
         try {
           localStorage.setItem(
             LS_KEY,
-              JSON.stringify({ folder, chatId, topicMode: MEM.topicMode, listCollapsed: MEM.listCollapsed, dlDir: MEM.dlDir, recentDirs: MEM.recentDirs })
+              JSON.stringify({ folder, chatId: MEM.chatId, topicMode: MEM.topicMode, listCollapsed: MEM.listCollapsed, dlDir: MEM.dlDir, recentDirs: MEM.recentDirs })
           );
         } catch (e) {}
       }, [folder, chatId]);
@@ -893,7 +1325,7 @@ window.__ModuleLoader__.load({
         toastTimer.current = setTimeout(() => setToast(null), 2600);
       }, []);
 
-      useEffect(() => {
+      const loadLists = useCallback((silent) => {
         getJson("/filters")
           .then((fs) => {
             setFolders(fs);
@@ -902,7 +1334,32 @@ window.__ModuleLoader__.load({
             } catch (e) {}
           })
           .catch(() => {});
-        getJson("/dialogs?limit=300")
+        return getJson("/dialogs?limit=300")
+          .then((ds) => {
+            setDialogs(ds);
+            try {
+              localStorage.setItem(DLG_CACHE_KEY, JSON.stringify(ds));
+            } catch (e) {}
+          })
+          .catch((e) => { if (!silent) setErr(String(e)); })
+          .finally(() => setListLoading(false));
+      }, []);
+      useEffect(() => {
+        loadLists(false);
+        // 官方 APP 里调分组/增删频道后最多 3 分钟自己跟上，不用手动
+        const iv = setInterval(() => loadLists(true), 180000);
+        return () => clearInterval(iv);
+      }, [loadLists]);
+      const refreshLists = () => {
+        getJson("/filters")
+          .then((fs) => {
+            setFolders(fs);
+            try {
+              localStorage.setItem(FOLD_CACHE_KEY, JSON.stringify(fs));
+            } catch (e) {}
+          })
+          .catch(() => {});
+        getJson("/dialogs?limit=300&fresh=1")
           .then((ds) => {
             setDialogs(ds);
             try {
@@ -910,8 +1367,11 @@ window.__ModuleLoader__.load({
             } catch (e) {}
           })
           .catch((e) => setErr(String(e)))
-          .finally(() => setListLoading(false));
-      }, []);
+          .finally(() => {
+            setListLoading(false);
+            showToast("频道与分组已刷新");
+          });
+      };
 
       const chat = useMemo(() => dialogs.find((d) => d.id === chatId) || null, [dialogs, chatId]);
 
@@ -925,6 +1385,14 @@ window.__ModuleLoader__.load({
         MEM.chatId = v;
         persist();
       };
+      /** 话题选择统一入口:记下每频道最后话题(切回时恢复我在哪个小组) */
+      const pickTopic = (t) => {
+        if (chatId != null) {
+          MEM.lastTopic[chatId] = t;
+          persistLastTopic();
+        }
+        setTopicState(t);
+      };
       const setMsgs = (updater) => {
         setMsgsState((old) => {
           const next = typeof updater === "function" ? updater(old) : updater;
@@ -933,22 +1401,21 @@ window.__ModuleLoader__.load({
         });
       };
 
-      /** 最后已读的消息比已装首屏还旧时,逐页向前补拉旧历史(最多 6 页),让恢复定位能找到它 */
-      const ensureCoversWm = useCallback(async (key, list) => {
-        const wm = readWmOf(key);
-        if (!wm || !list || !list.length || wm >= list[0].id) return list;
+      /** 目标消息比已装首屏还旧时,逐页向前补拉旧历史(最多 6 页),让定位/恢复能找到它 */
+      const ensureCoversTo = useCallback(async (key, list, target) => {
+        if (!target || !list || !list.length || target >= list[0].id) return list;
         const parts = String(key).split(":");
         const tp = parts[1] ? `&topic=${parts[1]}` : "";
         let cur = list;
         for (let i = 0; i < 6; i++) {
-          if (!cur.length || wm >= cur[0].id || cur.length < 100) break;
+          if (!cur.length || target >= cur[0].id || cur.length < 100) break;
           let older = null;
           try {
             older = await getJson(`/messages?id=${parts[0]}&limit=100&quotes=0&before_id=${cur[0].id}` + tp);
           } catch (e) {
             break;
           }
-          if (!older || !older.length) break;
+          if (!Array.isArray(older) || !older.length) break;
           const have = new Set(cur.map((r) => r.id));
           const added = older.filter((r) => !have.has(r.id));
           if (!added.length) break;
@@ -956,6 +1423,10 @@ window.__ModuleLoader__.load({
         }
         return cur;
       }, []);
+      const ensureCoversWm = useCallback(
+        (key, list) => ensureCoversTo(key, list, readWmOf(key)),
+        [ensureCoversTo]
+      );
 
       /** 打开会话：缓存秒显 + 后台静默增量补新；手动刷新或无缓存才全量拉 */
       const loadMsgs = useCallback(
@@ -976,8 +1447,6 @@ window.__ModuleLoader__.load({
               ensureCoversWm(key, cached).then((list) => {
                 coversDoneRef.current[key] = true;
                 if (activeKeyRef.current !== key) return;
-                // 基于当前缓存合并(增量补新可能已先写入),防用旧列表覆盖;
-                // 无新增也回传新数组,让"恢复定位"effect 再跑一轮(消息已删时兜底去底部)
                 setMsgsState((old) => {
                   const have = new Set(old.map((r) => r.id));
                   const added = list.filter((r) => !have.has(r.id));
@@ -990,8 +1459,9 @@ window.__ModuleLoader__.load({
             } else {
               coversDoneRef.current[key] = true;
             }
-            getJson(`/messages?id=${id}&limit=40&quotes=0` + topicParam)
+        getJson(`/messages?id=${id}&limit=40` + topicParam)
               .then((rows) => {
+                if (!Array.isArray(rows)) return;
                 if (activeKeyRef.current !== key) {
                   const cache = MEM.msgs[key] || [];
                   const have = new Set(cache.map((r) => r.id));
@@ -1011,20 +1481,28 @@ window.__ModuleLoader__.load({
               .catch(() => {});
             return;
           }
-          // 无缓存:只拉最新 100 条(官方同款节奏);已读位置更旧就先补拉几页;更早的滚到顶部再拉
+          // 无缓存:最新 100 条(官方同款节奏,默认落底);已读位置更旧就先补拉几页;更早的滚到顶部再拉
           setMsgsState([]);
           setLoading(true);
-          getJson(`/messages?id=${id}&limit=100&quotes=0` + topicParam)
+      getJson(`/messages?id=${id}&limit=100` + topicParam)
             .then(async (rows) => {
               if (activeKeyRef.current !== key) return;
-              let list = rows || [];
+              if (!Array.isArray(rows)) {
+                // 瞬时失败哨兵:清屏后自动重试一次,别当已耗尽
+                setLoading(false);
+                setTimeout(() => {
+                  if (activeKeyRef.current === key) loadMsgs(id, topicId);
+                }, 3000);
+                return;
+              }
+              let list = rows;
               list = await ensureCoversWm(key, list);
               coversDoneRef.current[key] = true;
               if (activeKeyRef.current !== key) return;
               setMsgsState(list);
               MEM.msgs[key] = list.slice(-10000);
               msgsKeyRef.current = key;
-              hasMoreRef.current = (rows || []).length >= 100;
+              hasMoreRef.current = rows.length >= 100;
               setLoading(false);
             })
             .catch((e) => {
@@ -1048,17 +1526,19 @@ window.__ModuleLoader__.load({
           activeKeyRef.current = null;
           hasMoreRef.current = true;
           loadingOlderRef.current = false;
+          setOlderLoading(false);
           setScrollPos({ up: false, down: false });
           return;
         }
         // 切会话:话题/频道信息/滚动恢复状态复位,防止旧频道数据带进新频道
-        setTopicState("all");
+        setTopicState(MEM.lastTopic[chatId] || "all");
         setTopics([]);
         setChannel(null);
         restoredFor.current = null;
         msgsKeyRef.current = null;
         hasMoreRef.current = true;
         loadingOlderRef.current = false;
+        setOlderLoading(false);
         setScrollPos({ up: false, down: false });
         let on = true;
         getJson(`/topics?id=${chatId}`)
@@ -1092,11 +1572,12 @@ window.__ModuleLoader__.load({
         loadMsgs(chatId, topic === "all" ? null : topic, true);
       };
 
-      /* 滚动恢复:定位到"最后已读"那条消息(频道/话题分开记,官方同款行为);无水位或消息已删则去底部 */
+      /* 滚动恢复:有阅读记录就定位到那条消息(官方同款),否则去底部(最新);补拉未完时等一轮 */
       useEffect(() => {
         if (!chatId || !msgs.length) return;
         const key = topic === "all" ? chatId : chatId + ":" + topic;
         if (msgsKeyRef.current !== key) return; // msgs 不是当前会话/话题的数据,不恢复
+        if (jumpRef.current && jumpRef.current.key === key) return; // 下载面板定位优先,恢复别抢滚动条
         if (restoredFor.current === key) return;
         const wm = readWmOf(key);
         const cur = MEM.msgs[key] || [];
@@ -1107,69 +1588,313 @@ window.__ModuleLoader__.load({
           const el = msgsRef.current;
           if (!el) return;
           const node = wm ? el.querySelector('[data-mid="' + wm + '"]') : null;
-          if (node) {
+          const savedPos = MEM.scrollPos[key];
+          if (savedPos != null && el.scrollHeight - el.clientHeight >= savedPos - 60) {
+            // 上次记下的滚动位置优先(切回恢复"我在哪");内容不够高再退阅读锚定/落底
+            el.scrollTop = Math.min(savedPos, Math.max(0, el.scrollHeight - el.clientHeight));
+          } else if (node) {
             const r = node.getBoundingClientRect();
             const cr = el.getBoundingClientRect();
             el.scrollTop = Math.max(0, el.scrollTop + r.top - cr.top - 8);
+            // 懒加载图片会改变布局,增量纠正几次把锚点消息钉在视口顶
+            [250, 800, 2000].forEach((ms) =>
+              setTimeout(() => {
+                if (restoredFor.current !== key) return; // 会话已切走,停止锚定
+                const n2 = el.querySelector('[data-mid="' + wm + '"]');
+                if (!n2) return;
+                const r2 = n2.getBoundingClientRect();
+                const c2 = el.getBoundingClientRect();
+                el.scrollTop = Math.max(0, el.scrollTop + r2.top - c2.top - 8);
+              }, ms)
+            );
           } else {
             el.scrollTop = el.scrollHeight;
+            // 懒加载图片/渐进渲染会把底部继续往下推,纠正几次确保真落底
+            [900, 2200].forEach((ms) =>
+              setTimeout(() => {
+                if (msgsRef.current) msgsRef.current.scrollTop = msgsRef.current.scrollHeight;
+              }, ms)
+            );
           }
+          // 定位后同步一次按钮可见性(程序化滚动未必触发 scroll 事件)
+          const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 120;
+          const nearTop = el.scrollTop < 160;
+          setScrollPos({ up: !nearTop, down: !nearBottom });
         });
       }, [msgs, chatId, topic]);
+      /* 提交后锚定:向上插入旧消息会把视口往下推,DOM 更新完成后把原顶部消息节点钉回视口顶;
+         用节点 rect 的相对差值而非 scrollHeight 差值(masonry+懒加载下高度差不可靠),渐进收敛 */
+      useEffect(() => {
+        const c = compensateRef.current;
+        if (!c || !msgsRef.current) return;
+        compensateRef.current = null;
+        const apply = () => {
+          // 补偿窗口内用户手动滚过就别再拽回视口,跟他抢滚动条是"乱了"的根源
+          if (manualScrollRef.current || !msgsRef.current) {
+            dbg("comp-skip-manual");
+            return;
+          }
+          if (activeKeyRef.current !== c.key) return; // 会话已切走,别再拽滚动条
+          // 按消息 id 现查节点:相册跨边界重挂时旧节点已死,闭包节点补偿会放弃导致跳视
+          const node = msgsRef.current.querySelector('[data-mid="' + c.mid + '"]');
+          if (!node) {
+            dbg("comp-skip-node", { mid: c.mid });
+            return;
+          }
+          const r = node.getBoundingClientRect();
+          const cr = msgsRef.current.getBoundingClientRect();
+          const delta = Math.round(r.top - cr.top - 8);
+          dbg("comp", { mid: c.mid, delta });
+          msgsRef.current.scrollTop += r.top - cr.top - 8;
+        };
+        apply();
+        [250, 800, 2000].forEach((ms) => setTimeout(apply, ms));
+      }, [msgs]);
+      /* 手动滚动意图标记:wheel/触摸/翻页键都会置位,补偿纠正据此让路 */
+      useEffect(() => {
+        const el = msgsRef.current;
+        if (!el) return;
+        const mark = () => { manualScrollRef.current = true; };
+        el.addEventListener("wheel", mark, { passive: true });
+        el.addEventListener("touchmove", mark, { passive: true });
+        const onKey = (e) => {
+          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) mark();
+        };
+        window.addEventListener("keydown", onKey);
+        return () => {
+          el.removeEventListener("wheel", mark);
+          el.removeEventListener("touchmove", mark);
+          window.removeEventListener("keydown", onKey);
+        };
+      }, [chatId]);
       /** 向上无限滚:接近顶部时拉上一块 100 条,插入后补偿 scrollTop 保持视觉位置不动 */
       const loadOlder = () => {
         const el = msgsRef.current;
         if (!el || !msgs.length || thread != null || !chatId) return;
+        // 程序化跳转(回顶/落底)途中别插旧消息:补偿会跟平滑动画抢滚动条
+        if (jumpingRef.current) return;
         if (!hasMoreRef.current || loadingOlderRef.current) return;
         const topicId = topic === "all" ? null : topic;
         const key = topicId ? chatId + ":" + topicId : chatId;
         if (activeKeyRef.current !== key) return;
         const oldestId = msgs[0].id;
+        dbg("loadOlder", { oldestId });
         loadingOlderRef.current = true;
-        const oldTop = el.scrollTop;
-        const oldH = el.scrollHeight;
+        setOlderLoading(true);
         getJson(
-          `/messages?id=${chatId}&limit=100&quotes=0&before_id=${oldestId}` +
+          `/messages?id=${chatId}&limit=100&before_id=${oldestId}` +
             (topicId ? `&topic=${topicId}` : "")
         )
           .then((rows) => {
             loadingOlderRef.current = false;
+            setOlderLoading(false);
             if (activeKeyRef.current !== key) return;
-            if (!rows || !rows.length) {
+            if (!Array.isArray(rows)) {
+              // 瞬时失败:hasMore 保持,自动重试(别一次超时就整会话杀死上滚)
+              setTimeout(() => {
+                if (activeKeyRef.current === key) loadOlder();
+              }, 2500);
+              return;
+            }
+            if (!rows.length) {
               hasMoreRef.current = false;
               return;
             }
+            // 记住当前顶部消息的 DOM 节点;提交后由 compensate effect 把它钉回视口顶,视口内容不跳
+            // 存消息 id 不存节点:提交后按 id 现查,相册重挂也不丢锚点
+            manualScrollRef.current = false;
+            compensateRef.current = { mid: oldestId, key };
             setMsgsState((old) => {
               const have = new Set(old.map((r) => r.id));
               const added = rows.filter((r) => !have.has(r.id));
-              if (!added.length) return old;
+              if (!added.length) {
+                compensateRef.current = null; // bail 不触发 msgs effect,清掉残留补偿标记
+                dbg("prepend-empty");
+                return old;
+              }
+              dbg("prepend", { added: added.length, first: added[0].id });
               const next = [...added, ...old];
               MEM.msgs[key] = next.slice(-10000);
               return next;
             });
-            // 顶部插入内容会把视口往下推,补回差值让当前看的内容不动
-            requestAnimationFrame(() =>
-              requestAnimationFrame(() => {
-                if (msgsRef.current)
-                  msgsRef.current.scrollTop = msgsRef.current.scrollHeight - oldH + oldTop;
-              })
-            );
             if (rows.length < 100) hasMoreRef.current = false;
           })
           .catch(() => {
             loadingOlderRef.current = false;
+            setOlderLoading(false);
           });
+      };
+      /* 顶部哨兵:哨兵进入视口(含 200px 预取边距)就拉上一页——不依赖 scroll 事件,
+         滚轮顶到边界浏览器不发 scroll 事件时照样能加载(官方就是这么做的) */
+      useEffect(() => {
+        const el = sentinelRef.current;
+        const sc = msgsRef.current;
+        if (!el || !sc) return;
+        const io = new IntersectionObserver(
+          (entries) => {
+            for (const e of entries) {
+              if (e.isIntersecting) loadOlder();
+            }
+          },
+          { root: sc, rootMargin: "600px 0px 0px 0px", threshold: 0 }
+        );
+        io.observe(el);
+        return () => io.disconnect();
+      }, [msgs]);
+      /* 下载面板"定位":切到对应频道/子分组并锚定到那条消息;比首屏旧就先补拉 */
+      const anchorJump = (j) => {
+        const anchor = (tries) => {
+          requestAnimationFrame(() => {
+            const el = msgsRef.current;
+            if (!el) return;
+            const node = el.querySelector('[data-mid="' + j.mid + '"]');
+            if (!node) {
+              if (tries < 4) setTimeout(() => anchor(tries + 1), 400);
+              else {
+                jumpRef.current = null;
+                showToast("目标帖子不在已加载范围");
+              }
+              return;
+            }
+            jumpingRef.current = true;
+            clearTimeout(jumpTimerRef.current);
+            jumpTimerRef.current = setTimeout(() => {
+              jumpingRef.current = false;
+            }, 3500);
+            restoredFor.current = j.key; // 定位即视为已恢复,后续 msgs 变化别再抢滚动条
+            const r = node.getBoundingClientRect();
+            const cr = el.getBoundingClientRect();
+            el.scrollTop = Math.max(0, el.scrollTop + r.top - cr.top - 8);
+            [250, 800, 2000].forEach((ms) =>
+              setTimeout(() => {
+                const el2 = msgsRef.current;
+                const n2 = el2 && el2.querySelector('[data-mid="' + j.mid + '"]');
+                if (!n2 || activeKeyRef.current !== j.key) return;
+                const r2 = n2.getBoundingClientRect();
+                const c2 = el2.getBoundingClientRect();
+                el2.scrollTop = Math.max(0, el2.scrollTop + r2.top - c2.top - 8);
+              }, ms)
+            );
+            jumpRef.current = null;
+          });
+        };
+        anchor(0);
+      };
+      const jumpToPost = (t) => {
+        const tTopic = t.topic || null;
+        const key = tTopic ? t.chat + ":" + tTopic : String(t.chat);
+        const j = { key, mid: t.mid };
+        jumpRef.current = j;
+        jumpEnsuredRef.current = null;
+        MEM.lastTopic[t.chat] = tTopic || "all";
+        persistLastTopic();
+        setShowDl(false);
+        if (t.chat !== chatId) {
+          setChatId(t.chat);
+          setTopicState(tTopic || "all");
+          return; // 切视图:msgs 提交后由 effect 接手补拉/锚定
+        }
+        const nowTopic = topic === "all" ? null : topic; // 当前子分组(闭包状态)
+        if (tTopic !== nowTopic) {
+          setTopicState(tTopic || "all"); // 切子分组:msgs 提交后由 effect 接手
+          return;
+        }
+        const cur = MEM.msgs[key] || [];
+        if (cur.length && j.mid >= cur[0].id) {
+          anchorJump(j); // 同视图且已覆盖:直接锚,不等 msgs 变化
+          return;
+        }
+        // 未覆盖:补拉合并,提交后 effect 重跑再锚(jumpRef 还在)
+        ensureCoversTo(key, cur, j.mid).then((list) => {
+          if (activeKeyRef.current !== key) return;
+          setMsgsState((old) => {
+            const have = new Set(old.map((r) => r.id));
+            const added = list.filter((r) => !have.has(r.id));
+            if (!added.length) return old;
+            const next = [...old, ...added].sort((a, b) => a.id - b.id);
+            MEM.msgs[key] = next.slice(-10000);
+            return next;
+          });
+        });
+      };
+      const onDeleteTask = (t) => {
+        postJson("/downloads/delete", { id: t.id })
+          .then((r) => {
+            showToast(r && r.moved ? "已删除,文件在回收站" : "已删除");
+            refreshDownloads();
+          })
+          .catch((e) => showToast("删除失败:" + e));
+      };
+      const onDeleteCached = (t) => {
+        postJson("/cached/delete", { path: t.path })
+          .then(() => {
+            showToast("已删除");
+            refreshCachedVideos();
+          })
+          .catch((e) => showToast("删除失败:" + e));
+      };
+      useEffect(() => {
+        const j = jumpRef.current;
+        if (!j || !msgs.length) return;
+        if (msgsKeyRef.current !== j.key) return;
+        if (j.mid < msgs[0].id) {
+          if (jumpEnsuredRef.current === j.key + ":" + j.mid) return;
+          jumpEnsuredRef.current = j.key + ":" + j.mid;
+          const key = j.key;
+          ensureCoversTo(key, msgs, j.mid).then((list) => {
+            if (activeKeyRef.current !== key) return;
+            setMsgsState((old) => {
+              const have = new Set(old.map((r) => r.id));
+              const added = list.filter((r) => !have.has(r.id));
+              if (!added.length) return old;
+              const next = [...old, ...added].sort((a, b) => a.id - b.id);
+              MEM.msgs[key] = next.slice(-10000);
+              return next;
+            });
+          });
+          return; // 合并提交后 effect 重跑,mid 已覆盖 → 走锚定
+        }
+        anchorJump(j);
+      }, [msgs]);
+      /** 回到底部:最新已在首屏,直接落底;懒加载/渲染会把底部往下推,纠正几次确保真落底 */
+      const loadToEnd = () => {
+        if (!msgsRef.current) return;
+        jumpingRef.current = true; // 跳转全程不标已读
+        dbg("jumpBottom");
+        clearTimeout(jumpTimerRef.current);
+        jumpTimerRef.current = setTimeout(() => { jumpingRef.current = false; }, 3500);
+        requestAnimationFrame(() => {
+          if (msgsRef.current)
+            msgsRef.current.scrollTo({ top: msgsRef.current.scrollHeight, behavior: "smooth" });
+        });
+        [900, 2200].forEach((ms) =>
+          setTimeout(() => {
+            if (msgsRef.current) msgsRef.current.scrollTo({ top: msgsRef.current.scrollHeight });
+          }, ms)
+        );
       };
       const onScroll = () => {
         if (!chatId || !msgsRef.current) return;
         const el = msgsRef.current;
         if (thread != null) return; // 评论线程的 scrollTop 不写进主列表滚动位置
+        const nowDbg = Date.now();
+        if (nowDbg - (lastDbgRef.current || 0) > 300) {
+          lastDbgRef.current = nowDbg;
+          dbg("scroll");
+        }
         const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 120;
         const nearTop = el.scrollTop < 160;
         const up = !nearTop;
         const down = !nearBottom;
         setScrollPos((s) => (s.up === up && s.down === down ? s : { up, down }));
-        if (nearTop) loadOlder();
+        const key = topic === "all" ? chatId : chatId + ":" + topic;
+        // 恢复完成前不存位置:首屏渲染自带的 scroll 事件会存下脏 0,把下次恢复钉在顶部
+        if (key && restoredFor.current === key) {
+          MEM.scrollPos[key] = Math.round(el.scrollTop);
+          clearTimeout(posTimerRef.current);
+          posTimerRef.current = setTimeout(persistScrollPos, 800);
+        }
+        if (el.scrollTop < 900) loadOlder(); // 提前预取:慢链路下用户到顶前就开始拉
       };
 
       useEffect(() => {
@@ -1210,6 +1935,39 @@ window.__ModuleLoader__.load({
         return rows;
       }, [dialogs, folders, folder, search]);
 
+      /* 批量缓存可见性:轮询逐频道足迹+队列进度;当前批消息查哪些已缓存落地 */
+      const dlgSig = useMemo(() => (dialogs || []).map((d) => d.id).join(","), [dialogs]);
+      useEffect(() => {
+        let dead = false;
+        const tick = async () => {
+          try {
+            const titles = (filtered || []).slice(0, 80).map((d) => d.title);
+            const r = await postJson("/bulkstats", { titles });
+            if (dead) return;
+            setBulkStats(r.chats || {});
+          } catch {}
+        };
+        tick();
+        const iv = setInterval(tick, 10000);
+        return () => {
+          dead = true;
+          clearInterval(iv);
+        };
+      }, [dlgSig, filtered, folder, search]);
+      useEffect(() => {
+        if (!chat || !chat.title || !msgs.length) return;
+        let dead = false;
+        const ids = msgs.slice(0, 120).map((m) => m.id);
+        postJson("/cachecheck", { title: chat.title, ids })
+          .then((r) => {
+            if (!dead && r && r.cached) setCachedMids(new Set(r.cached));
+          })
+          .catch(() => {});
+        return () => {
+          dead = true;
+        };
+      }, [msgs, chatId, thread, chat]);
+
       const railItems = useMemo(() => {
         const all = [{ id: "all", title: "所有聊天", icon: "chat", dot: dialogs.reduce((s, d) => s + (d.unread || 0), 0) }];
         const per = folders.map((f) => ({
@@ -1233,7 +1991,7 @@ window.__ModuleLoader__.load({
 
       const onDownloadIn = (cid, m) => {
         if (!cid) return;
-        postJson("/download", { chat: cid, id: m.id, out: dlDir })
+        postJson("/download", { chat: cid, id: m.id, out: dlDir, topic: cid === chatId && topic !== "all" ? topic : undefined })
           .then((r) => {
             refreshDownloads();
             const t = r && r.task;
@@ -1272,15 +2030,46 @@ window.__ModuleLoader__.load({
       };
 
       const retryTask = (t) => {
-        postJson("/download", { chat: t.chat, id: t.mid, out: dlDir })
+        postJson("/download", { chat: t.chat, id: t.mid, out: dlDir, topic: t.topic || undefined })
           .then(() => refreshDownloads())
           .catch((e) => showToast("重试失败：" + e));
+      };
+
+      const queueAct = (action, id, value) => {
+        const body = { action };
+        if (id !== undefined && id !== null) body.id = id;
+        if (value !== undefined) body.value = value;
+        postJson("/queue", body).then((s) => setQSnap(s)).catch((e) => showToast("队列操作失败：" + e));
+      };
+      const reorderQueue = (fromId, toId) => {
+        const items = (qSnap && qSnap.items) || [];
+        const pend = items.filter((x) => x.status === "pending").map((x) => x.id);
+        const fi = pend.indexOf(fromId);
+        const ti = pend.indexOf(toId);
+        if (fi < 0 || ti < 0 || fi === ti) return;
+        pend.splice(ti, 0, pend.splice(fi, 1)[0]);
+        postJson("/queue", { action: "reorder", order: pend }).then((s) => setQSnap(s)).catch(() => {});
+      };
+      const addToQueue = (cid, topic, title) => {
+        postJson("/queue", { action: "add", cid, topic: topic || null, title })
+          .then((s) => { setQSnap(s); showToast("已加入缓存队列"); })
+          .catch((e) => showToast("加入队列失败：" + e));
+      };
+      const ctxFor = (e, items) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setCtxMenu({ x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 60), items });
+      };
+      const delCached = (v) => {
+        postJson("/cached/delete", { path: v.path })
+          .then(() => loadCachedVids(cvSearch))
+          .catch((e) => showToast("删除失败：" + e));
       };
 
       const onPlayVlc = (m, cid) => {
         const c = cid ?? chatId; // 跨频道查看器打开的媒体用消息自带的 cid
         if (!c) return;
-        postJson("/play", { chat: c, id: m.id })
+        postJson("/play", { chat: c, id: m.id, topic: c === chatId && topic !== "all" ? topic : undefined })
           .then(() => showToast("已交给 VLC"))
           .catch((e) => showToast("VLC 播放失败：" + e));
       };
@@ -1290,7 +2079,8 @@ window.__ModuleLoader__.load({
         const local = localBy[c + ":" + m.id];
         return local
           ? API + "/file?path=" + encodeURIComponent(local)
-          : API + "/stream?chat=" + c + "&id=" + m.id;
+          : API + "/stream?chat=" + c + "&id=" + m.id +
+            (c === chatId && topic !== "all" ? "&topic=" + topic : "");
       };
 
       const onPlayVlcPath = (path) => {
@@ -1360,7 +2150,17 @@ window.__ModuleLoader__.load({
       };
 
       const saveScope = () => {
-        postJson("/cache/scope", { ids: scopeCheck })
+        // 分组列表还没加载出来就别存：空列表点保存等于把清单写没（2026-12-26 事故形态之一）
+        if (!folders.length) {
+          showToast("分组列表加载中，稍后再存");
+          return;
+        }
+        // 顺带存标题（只作展示/回读，匹配仍按 id）
+        const titles = {};
+        for (const f of folders) {
+          if (scopeCheck.includes(String(f.id))) titles[String(f.id)] = f.title || "";
+        }
+        postJson("/cache/scope", { ids: scopeCheck, titles })
           .then(() => {
             setScopeOpen(false);
             showToast("缓存范围已保存");
@@ -1394,7 +2194,8 @@ window.__ModuleLoader__.load({
           return;
         }
         setViewer({
-          url: API + "/stream?chat=" + chatId + "&id=" + m.id,
+          url: API + "/stream?chat=" + chatId + "&id=" + m.id +
+            (topic !== "all" ? "&topic=" + topic : ""),
           kind: kind === "audio" ? "audio" : "video",
           msg: m,
         });
@@ -1434,6 +2235,9 @@ window.__ModuleLoader__.load({
         if (!el || inThread || viewKey == null || !viewMsgs.length) return;
         const io = new IntersectionObserver(
           (entries) => {
+            if (jumpingRef.current) return; // 跳转路过不算已读,落定后恢复
+            // 切换瞬间 msgs 还挂着旧视图、viewKey 已是新 key:别把旧消息 id 误标进新视图的水位
+            if (msgsKeyRef.current !== viewKey) return;
             let changed = false;
             for (const en of entries) {
               if (!en.isIntersecting) continue;
@@ -1543,6 +2347,27 @@ window.__ModuleLoader__.load({
               ),
               h("div", { className: "nm" }, f.title)
             )
+          ),
+          h("div", { className: "tgv-rail-grow" }),
+          h(
+            "div",
+            {
+              className: "tgv-rail-item",
+              title: "下载管理",
+              onClick: () => window.dispatchEvent(new CustomEvent("tgv-overlay", { detail: { what: "dl" } })),
+            },
+            h("div", { style: { color: "var(--dsw-alias-label-secondary, #7d8b9d)" } }, ic("download", 20)),
+            h("div", { className: "nm" }, "下载管理")
+          ),
+          h(
+            "div",
+            {
+              className: "tgv-rail-item",
+              title: "缓存管理",
+              onClick: () => window.dispatchEvent(new CustomEvent("tgv-overlay", { detail: { what: "queue" } })),
+            },
+            h("div", { style: { color: "var(--dsw-alias-label-secondary, #7d8b9d)" } }, ic("hdd", 20)),
+            h("div", { className: "nm" }, "缓存管理")
           )
         ),
         h(
@@ -1573,17 +2398,43 @@ window.__ModuleLoader__.load({
             filtered.map((d) =>
               h(
                 "div",
-                { key: d.id, className: "tgv-chat" + (d.id === chatId ? " on" : ""), onClick: () => openChat(d.id) },
+                {
+                  key: d.id,
+                  className: "tgv-chat" + (d.id === chatId ? " on" : ""),
+                  onClick: () => openChat(d.id),
+                  onContextMenu: (e) => ctxFor(e, [
+                    {
+                      label: "加入缓存队列",
+                      disabled: d.banned,
+                      title: d.banned ? "频道被封 · 仅本地缓存" : "",
+                      onClick: () => addToQueue(d.id, null, d.title),
+                    },
+                  ]),
+                },
                 h(Ava, { id: d.id, color: d.color, ch: (d.title || "?")[0] }),
                 h(
                   "div",
                   { className: "mid" },
                   h("div", { className: "row1" },
                     h("span", { className: "nm" }, d.title),
+                    d.banned ? h("span", { className: "tgv-bbadge", title: "频道被封 · 仅本地缓存" }, "封禁") : null,
                     d.pinned ? h("span", { className: "tm" }, ic("pin", 12)) : null,
                     h("span", { className: "tm" }, fmtListTime(d.time))
                   ),
                   h("div", { className: "row2" },
+                    bulkStats[d.title] && bulkStats[d.title].files > 0
+                      ? h(
+                          "span",
+                          {
+                            className: "tgv-cbadge",
+                            title:
+                              "本地缓存 " + bulkStats[d.title].files + " 个文件 · " +
+                              (bulkStats[d.title].bytes / 1048576).toFixed(1) + " MB · " + bulkStats[d.title].mids + " 帖",
+                          },
+                          ic("hdd", 12),
+                          (bulkStats[d.title].bytes / 1048576).toFixed(1) + "M"
+                        )
+                      : null,
                     h("span", { className: "pv" }, d.preview || (d.kind === "Channel" ? "频道" : "会话")),
                     d.unread > 0 ? h("span", { className: "bd" }, d.unread > 999 ? "999+" : d.unread) : null
                   )
@@ -1595,13 +2446,21 @@ window.__ModuleLoader__.load({
         h(
           "section",
           { className: "tgv-view" },
-          listCollapsed
-            ? h(
-                "div",
-                { className: "tgv-fab", title: "展开频道列表", onClick: () => setListCollapsed(false) },
-                ic("chevR", 16)
-              )
-            : null,
+            listCollapsed
+              ? h(
+                  "div",
+                  { className: "tgv-fab", title: "展开频道列表", onClick: () => setListCollapsed(false) },
+                  ic("chevR", 16)
+                )
+              : null,
+            queueOpen
+              ? h(QueueDrawer, {
+                  snap: qSnap,
+                  onClose: () => setQueueOpen(false),
+                  act: queueAct,
+                  onReorder: reorderQueue,
+                })
+              : null,
           inThread
             ? h(
                 "header",
@@ -1627,7 +2486,8 @@ window.__ModuleLoader__.load({
                   "header",
                   { className: "tgv-vhead" },
                   h("div", null,
-                    h("div", { className: "nm" }, chat.title),
+                    h("div", { className: "nm" }, chat.title,
+                      chat.banned ? h("span", { className: "tgv-bbadge", title: "频道被封 · 仅本地缓存" }, "已封禁 · 本地缓存") : null),
                     h("div", { className: "sub" }, channel ? `${channel.participants ?? "?"} 位成员` : "")
                   ),
                   pf && pf.state === "running"
@@ -1636,13 +2496,26 @@ window.__ModuleLoader__.load({
                         { className: "tgv-pfpill", title: "后台预抓文字+图片中" },
                         "预抓 " + (pf.msgs || 0) + " 文 " + (pf.imgsDone || 0) + "/" + (pf.imgs || 0) + " 图"
                       )
-                    : null,
+                    : pf && pf.persisted && pf.state === "done"
+                      ? h(
+                          "span",
+                          {
+                            className: "tgv-pfpill",
+                            title: "预抓已完成 · 水位 #" + (pf.head || "?") + " · 再触发只补新消息",
+                          },
+                          "已预抓 " + (pf.msgs || 0) + " 文"
+                        )
+                      : pf && pf.persisted && pf.state === "stopped"
+                        ? h(
+                            "span",
+                            {
+                              className: "tgv-pfpill",
+                              title: "预抓被停 · 游标 #" + (pf.cursor || "?") + " · 可续扫不重头",
+                            },
+                            "预抓已停 · 可续"
+                          )
+                        : null,
                   h("div", { className: "tgv-grow" }),
-                  h(
-                    "button",
-                    { className: "tgv-iconbtn", title: "缓存设置", onClick: openScope },
-                    ic("settings", 18)
-                  ),
                   h(
                     "button",
                     { className: "tgv-iconbtn", title: "刷新本频道消息", onClick: refreshChat },
@@ -1650,9 +2523,8 @@ window.__ModuleLoader__.load({
                   ),
                   h(
                     "button",
-                    { className: "tgv-iconbtn", title: "下载管理", onClick: () => setShowDl(true), style: { position: "relative" } },
-                    ic("download", 18),
-                    dlActive > 0 ? h("span", { className: "tgv-dlbadge" }, dlActive > 99 ? "99+" : dlActive) : null
+                    { className: "tgv-iconbtn", title: "刷新频道与分组", onClick: refreshLists },
+                    ic("folder", 18)
                   ),
                   h(
                     "button",
@@ -1681,12 +2553,6 @@ window.__ModuleLoader__.load({
                   { className: "tgv-vhead" },
                   h("div", { className: "sub" }, "选择一个会话"),
                   h("div", { className: "tgv-grow" }),
-                  h(
-                    "button",
-                    { className: "tgv-iconbtn", title: "下载管理", onClick: () => setShowDl(true), style: { position: "relative" } },
-                    ic("download", 18),
-                    dlActive > 0 ? h("span", { className: "tgv-dlbadge" }, dlActive > 99 ? "99+" : dlActive) : null
-                  ),
                   h(
                     "button",
                     {
@@ -1718,14 +2584,23 @@ window.__ModuleLoader__.load({
                   { className: "tgv-vtopics" },
                   h(
                     "div",
-                    { className: "tgv-vtopic" + (topic === "all" ? " on" : ""), onClick: () => setTopicState("all") },
+                    { className: "tgv-vtopic" + (topic === "all" ? " on" : ""), onClick: () => pickTopic("all") },
                     "全部"
                   ),
                   topics.map((t) =>
                     h(
                       "div",
-                      { key: t.id, className: "tgv-vtopic" + (topic === t.id ? " on" : ""), onClick: () => setTopicState(t.id) },
-                      t.title
+                      {
+                        key: t.id, className: "tgv-vtopic" + (topic === t.id ? " on" : ""), onClick: () => pickTopic(t.id),
+                        onContextMenu: (e) => ctxFor(e, [
+                          { label: "加入缓存队列", onClick: () => addToQueue(chatId, t.id, t.title + " · 分组") },
+                        ]),
+                      },
+                      t.title,
+                      h("span", {
+                        className: "tgv-tcache" + (t.cached ? "" : " off"),
+                        title: t.cached ? "有本地缓存（" + (t.cached_rows || 0) + " 条）" : "无本地缓存",
+                      }, t.cached ? "●" : "○")
                     )
                   )
                 )
@@ -1739,14 +2614,23 @@ window.__ModuleLoader__.load({
                     { className: "tgv-chips" },
                     h(
                       "div",
-                      { className: "tgv-chip" + (topic === "all" ? " on" : ""), onClick: () => setTopicState("all") },
+                      { className: "tgv-chip" + (topic === "all" ? " on" : ""), onClick: () => pickTopic("all") },
                       "全部"
                     ),
                     topics.map((t) =>
                       h(
                         "div",
-                        { key: t.id, className: "tgv-chip" + (topic === t.id ? " on" : ""), onClick: () => setTopicState(t.id) },
-                        t.title
+                        {
+                          key: t.id, className: "tgv-chip" + (topic === t.id ? " on" : ""), onClick: () => pickTopic(t.id),
+                          onContextMenu: (e) => ctxFor(e, [
+                            { label: "加入缓存队列", onClick: () => addToQueue(chatId, t.id, t.title + " · 分组") },
+                          ]),
+                        },
+                        t.title,
+                        h("span", {
+                          className: "tgv-tcache" + (t.cached ? "" : " off"),
+                          title: t.cached ? "有本地缓存（" + (t.cached_rows || 0) + " 条）" : "无本地缓存",
+                        }, t.cached ? "●" : "○")
                       )
                     )
                   )
@@ -1755,6 +2639,10 @@ window.__ModuleLoader__.load({
                 ? h(
                     "div",
                     { className: "tgv-msgs", ref: msgsRef, onScroll },
+                    h("div", { ref: sentinelRef, key: "sentinel", style: { height: 1, flex: "none" } }),
+                    olderLoading
+                      ? h("div", { className: "tgv-oldload" }, "加载更早的消息…")
+                      : null,
                     loading && !viewMsgs.length
                       ? h(
                           "div",
@@ -1765,8 +2653,8 @@ window.__ModuleLoader__.load({
                       : null,
                     buildItems(viewMsgs).map((it) =>
                       it.single
-                        ? h(MsgBlock, { m: it.single, prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onPlayVlc, onThread, inThread, onExpandIn, onDownloadIn, wm: wmNow, key: it.single.id })
-                        : h(Album, { ms: it.ms, chatId: viewChat, dl, onExpand, onDownload, srcOf, prevMsg: it.prevMsg, onThread, wm: wmNow, key: it.ms[0].id })
+                        ? h(MsgBlock, { m: it.single, cached: cachedMids.has(it.single.id), prev: it.prevMsg, chatId: viewChat, dl, dlPath: localBy[viewChat + ":" + it.single.id], onDownload, onExpand, onPlayVlc, onThread, inThread, onExpandIn, onDownloadIn, wm: wmNow, key: it.single.id })
+                        : h(Album, { ms: it.ms, chatId: viewChat, dl, onExpand, onDownload, srcOf, prevMsg: it.prevMsg, onThread, wm: wmNow, onPlayVlc, key: it.ms[0].id })
                     )
                   )
                 : h("div", { className: "tgv-empty" }, "左侧选一个频道/会话"),
@@ -1781,7 +2669,19 @@ window.__ModuleLoader__.load({
                           {
                             className: "tgv-sbtn",
                             title: "回到顶部",
-                            onClick: () => msgsRef.current && msgsRef.current.scrollTo({ top: 0, behavior: "smooth" }),
+                            onClick: () => {
+                              // 精准跳到频道第一条;路过的内容不标已读
+                              jumpingRef.current = true;
+                              dbg("jumpTop");
+                              clearTimeout(jumpTimerRef.current);
+                              jumpTimerRef.current = setTimeout(() => {
+                                jumpingRef.current = false;
+                                // 跳完若真在顶部,补触发一次上翻加载(途中被门挡掉的哨兵)
+                                const el2 = msgsRef.current;
+                                if (el2 && el2.scrollTop < 900) loadOlder();
+                              }, 1500);
+                              if (msgsRef.current) msgsRef.current.scrollTo({ top: 0, behavior: "smooth" });
+                            },
                           },
                           ic("chevUp", 18)
                         )
@@ -1792,9 +2692,7 @@ window.__ModuleLoader__.load({
                           {
                             className: "tgv-sbtn",
                             title: "回到底部",
-                            onClick: () =>
-                              msgsRef.current &&
-                              msgsRef.current.scrollTo({ top: msgsRef.current.scrollHeight, behavior: "smooth" }),
+                            onClick: () => loadToEnd(),
                           },
                           ic("chevDown", 18)
                         )
@@ -1888,7 +2786,17 @@ window.__ModuleLoader__.load({
                 h("span", { className: "tgv-dltitle" }, "下载"),
                 h("span", { className: "tgv-dlcount" }, downloads.length + " 个任务 · " + dlActive + " 进行中"),
                 h("div", { className: "tgv-dlgrow" }),
-                h("button", { className: "tgv-dlact", onClick: () => setShowDl(false) }, "关闭")
+                h("button", { className: "tgv-xbtn", title: "关闭", onClick: () => setShowDl(false) }, "✕")
+              ),
+              h(
+                "div",
+                { className: "tgv-chipsf" },
+                [["all", "全部"], ["active", "进行中"], ["error", "失败"], ["done", "完成"]].map(([k, lab]) =>
+                  h("span", {
+                    key: k, className: "tgv-chipf" + (dlFilter === k ? " on" : ""),
+                    onClick: () => setDlFilter(k),
+                  }, lab)
+                )
               ),
               h(
                 "div",
@@ -1924,19 +2832,86 @@ window.__ModuleLoader__.load({
               ),
               h(
                 "div",
+                { className: "tgv-dltop" },
+                h("span", { className: "tgv-dltitle" }, "缓存视频"),
+                h("span", { className: "tgv-dlcount" }, cachedVids.length + " 条"),
+                h("div", { className: "tgv-dlgrow" }),
+                h("input", {
+                  className: "tgv-dlsearch",
+                  value: cvSearch,
+                  placeholder: "搜文件名/频道",
+                  onChange: (e) => setCvSearch(e.target.value),
+                  onKeyDown: (e) => { if (e.key === "Enter") loadCachedVids(cvSearch); },
+                })
+              ),
+              h(
+                "div",
+                { className: "tgv-dllist" },
+                cachedVids.length === 0
+                  ? h("div", { className: "tgv-dlempty" }, "无缓存视频" + (cvSearch ? " · 搜不到" : ""))
+                  : cachedVids.map((v) =>
+                      h(CachedVidRow, {
+                        v, key: v.path, onPlay: playLocal, onVlc: onPlayVlcPath,
+                        onJump: jumpToPost, onDelete: delCached,
+                      })
+                    )
+              ),
+              h(
+                "div",
                 { className: "tgv-dllist" },
                 downloads.length === 0
                   ? h("div", { className: "tgv-dlempty" }, "暂无下载任务")
-                  : downloads.map((t) =>
-                      h(DlRow, {
-                        t,
-                        key: t.id,
-                        title: (dialogs.find((d) => d.id === t.chat) || {}).title,
-                        onPlay: playLocal,
-                        onRetry: retryTask,
-                        onPlayVlc: onPlayVlcPath,
-                      })
-                    )
+                  : h(
+                      "div",
+                      { className: "tgv-dlgrid" },
+                        downloads
+                          .filter((t) =>
+                            dlFilter === "all"
+                              ? true
+                              : dlFilter === "active"
+                                ? t.status === "downloading" || t.status === "queued"
+                                : dlFilter === "error"
+                                  ? t.status === "error"
+                                  : t.status === "done")
+                          .map((t) =>
+                        h(DlRow, {
+                          t,
+                          key: t.id,
+                          title: (dialogs.find((d) => d.id === t.chat) || {}).title,
+                          topicTitle: t.topic_title,
+                          onPlay: playLocal,
+                          onRetry: retryTask,
+                          onPlayVlc: onPlayVlcPath,
+                          onJump: jumpToPost,
+                          onDelete: onDeleteTask,
+                        })
+                      )
+                    ),
+                (() => {
+                  const extra = cachedVideos.filter(
+                    (cv) => !downloads.some((d) => d.chat === cv.chat && d.mid === cv.mid && d.status === "done")
+                  );
+                  if (!extra.length) return null;
+                  return [
+                    h("div", { className: "tgv-dlsection", key: "cached-h" }, "本地缓存（视频） · " + extra.length + " 个"),
+                    h(
+                      "div",
+                      { className: "tgv-dlgrid", key: "cached-g" },
+                      extra.map((cv) =>
+                        h(DlRow, {
+                          t: { ...cv, id: "cache_" + cv.chat + "_" + cv.mid, status: "done" },
+                          key: "cache_" + cv.chat + "_" + cv.mid,
+                          title: (dialogs.find((d) => d.id === cv.chat) || {}).title,
+                          onPlay: playLocal,
+                          onPlayVlc: onPlayVlcPath,
+                          onJump: jumpToPost,
+                          onDelete: onDeleteCached,
+                          cachedOnly: true,
+                        })
+                      )
+                    ),
+                  ];
+                })()
               )
             )
           : null,
@@ -1986,7 +2961,10 @@ window.__ModuleLoader__.load({
                       overflowY: "auto",
                     },
                   },
-                  [{ id: "all", title: "所有聊天" }, ...folders].map((f) =>
+                  folders.length === 0
+                    ? h("div", { style: { fontSize: 12, color: "var(--dsw-alias-label-secondary, #708499)", padding: "4px 0" } },
+                        "分组列表加载中…加载完成前保存会被拦住，防止把清单写空。")
+                    : [{ id: "all", title: "所有聊天" }, ...folders].map((f) =>
                     h(
                       "label",
                       {
@@ -2018,8 +2996,34 @@ window.__ModuleLoader__.load({
                   "div",
                   { className: "bar" },
                   h("div", { className: "tgv-grow" }),
-                  h("button", { className: "tgv-more", onClick: saveScope }, "保存"),
+                  h("button", {
+                    className: "tgv-more",
+                    disabled: folders.length === 0,
+                    style: folders.length === 0 ? { opacity: 0.5, cursor: "default" } : null,
+                    onClick: saveScope,
+                  }, "保存"),
                   h("button", { className: "tgv-more", onClick: () => setScopeOpen(false) }, "取消")
+                )
+              )
+            )
+          : null,
+        ctxMenu
+          ? h(
+              "div",
+              { className: "tgv-ctxmenu", style: { left: ctxMenu.x, top: ctxMenu.y }, onClick: (e) => e.stopPropagation() },
+              ctxMenu.items.map((it, i) =>
+                h(
+                  "div",
+                  {
+                    key: i,
+                    className: "tgv-ctxitem" + (it.disabled ? " dis" : ""),
+                    title: it.title || "",
+                    onClick: () => {
+                      if (!it.disabled && it.onClick) it.onClick();
+                      setCtxMenu(null);
+                    },
+                  },
+                  it.label
                 )
               )
             )
