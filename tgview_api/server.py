@@ -41,7 +41,7 @@ from telethon.tl.functions.messages import (
 from telethon.tl.functions.channels import GetFullChannelRequest
 
 # 执行核心（REQ-1 重造）：同目录模块；脚本方式运行时 sys.path 含本目录
-from executor import QueueExecutor
+from executor import QueueExecutor, download_media_unified
 
 PORT = 35999
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1335,7 +1335,12 @@ def _pf_run(cid, kind, upd, pfx, media_key, sem_release=True):
 
 def _pf_job(cid):
     """逐页翻全量消息写镜像；图片消息入并行队列落缓存。水位/游标见 _pf_run。"""
-    _PF_SEM.acquire()
+    if not _PF_SEM.acquire(timeout=600):
+        # 安全网（REQ-1-1-6）：4 路被占满 600s（通常是挂死 job）→ 不再永久阻塞，
+        # 标状态返回，面板不显幽灵 running（_maybe_prefetch 预登记了 running）
+        _pf_update(cid, state="stopped", message="预抓队列满（4 路在跑），稍后再试")
+        _pf_persist(cid, state="stopped", message="预抓队列满（4 路在跑），稍后再试")
+        return
     try:
         _pf_run(cid, "img", _pf_update, "", "imgs")
     except Exception as exc:
@@ -1374,7 +1379,12 @@ def _pfv_update(cid, **kw):
 
 def _pfjob_videos(cid):
     """整群视频预抓：翻全量消息，视频消息入并行队列落缓存。水位/游标见 _pf_run。"""
-    _PF_SEM.acquire()
+    if not _PF_SEM.acquire(timeout=600):
+        # 安全网（REQ-1-1-6）：4 路被占满 600s（通常是挂死 job）→ 不再永久阻塞，
+        # 标状态返回，面板不显幽灵 running（_maybe_pfvid 预登记了 running）
+        _pfv_update(cid, state="stopped", message="预抓队列满（4 路在跑），稍后再试")
+        _pf_persist(cid, vid_state="stopped", message="预抓队列满（4 路在跑），稍后再试")
+        return
     try:
         _pf_run(cid, "vid", _pfv_update, "vid_", "vids")
     except Exception as exc:
@@ -1672,65 +1682,36 @@ async def _worker_main():
                 try:
                     if not _media_existing(cid, mid):
                         _wlog(f"  getmsg {cid}_{mid}")
-                        msg = await cl.get_messages(PeerChannel(cid), ids=mid)
+                        # 取消息有界（REQ-1-1-6）：无超时的 get_messages 是 worker 卡死源
+                        msg = await asyncio.wait_for(
+                            cl.get_messages(PeerChannel(cid), ids=mid), 90)
                         _wlog(f"  msg ok {cid}_{mid}")
-                        # 看门狗：传输中断连（120s 无字节动静）就取消换下一个；总上限 40 分钟
-                        fut = asyncio.ensure_future(cl.download_media(msg, file=p))
-                        last = -1
-                        idle = 0
-                        cancelled = False
-                        while not fut.done():
-                            await asyncio.sleep(10)
-                            # telethon 实际落盘是 p+自动补的扩展名，监控对象
-                            # 得覆盖候选路径，否则健康下载也被当成 idle 掐掉
-                            sz = 0
-                            for cand in _candidate_paths(p):
-                                try:
-                                    sz = max(sz, os.path.getsize(cand))
-                                except OSError:
-                                    pass
-                            if sz == last:
-                                idle += 10
-                            else:
-                                idle = 0
-                                last = sz
-                            if idle >= 120:
-                                _wlog(f"  idle-skip {kind} {cid}_{mid} sz={sz}")
-                                _e = _SKIP.get((cid, mid)) or {}
-                                _SKIP[(cid, mid)] = {"kind": kind, "tries": _e.get("tries", 0) + 1}
-                                if kind == "pfvid":
-                                    _VPAUSE["fails"] += 1
-                                    if _VPAUSE["fails"] >= 3:
-                                        _VPAUSE["until"] = _time.time() + 600
-                                        _VPAUSE["fails"] = 0
-                                        _wlog("  video queue paused 600s (node throttling big transfers)")
-                                fut.cancel()
-                                cancelled = True
-                                ok = False
-                                # 取舍：cancel 对卡死协程不生效，再给 2s 容忍并
-                                # 检查一次（恰好在可 await 点时能自行收尾），不死等；
-                                # 仍卡着的成为悬空任务（看门狗逐个踢、自愈重排，有界）
-                                await asyncio.sleep(2)
-                                if not fut.done():
-                                    _wlog(f"  cancel ineffective, task dangling {cid}_{mid}")
-                                _remove_partial(p)
-                                break
-                        # 总上限按文件体量估（300KB/s 假设），地板 10 分钟天花板 40 分钟
-                        if not cancelled:
-                            _cap = int(min(2400, max(600, _msg_size(msg) / 300000))) if _msg_size(msg) else 600
-                            await asyncio.wait_for(fut, _cap)
-                except Exception:
+                        # 统一执行器（REQ-1-1-6）：存在即跳过 → .part → 体量上限 →
+                        # 字节级 idle 看门狗 → 校验 → 原子转正；idle/超限抛 TimeoutError，
+                        # 残件由执行器自清（坏文件不转正为"已缓存"）
+                        await download_media_unified(
+                            cl, msg, p, verify=_verify_media,
+                            idle_timeout=120.0, poll=2.0)
+                except TimeoutError as exc:
+                    # idle/体量超时 → 跳过计数 + 视频熔断（策略不变，执行体换统一执行器）
+                    _wlog(f"  idle-skip {kind} {cid}_{mid}: {exc}"[:120])
+                    _e = _SKIP.get((cid, mid)) or {}
+                    _SKIP[(cid, mid)] = {"kind": kind, "tries": _e.get("tries", 0) + 1}
+                    if kind == "pfvid":
+                        _VPAUSE["fails"] += 1
+                        if _VPAUSE["fails"] >= 3:
+                            _VPAUSE["until"] = _time.time() + 600
+                            _VPAUSE["fails"] = 0
+                            _wlog("  video queue paused 600s (node throttling big transfers)")
                     ok = False
-                    # 残件按候选扩展名清（telethon 落盘带自动补的扩展名）
-                    _remove_partial(p)
+                except Exception as exc:
+                    ok = False
+                    _wlog(f"  pf exc {cid}_{mid} {type(exc).__name__}: {exc}"[:120])
                 if ok:
-                    # telethon 实际落盘可能是 p.jpg/p.mp4 等带扩展名路径；
-                    # _media_existing 按 _MEDIA_EXTS 候选查找，已兼容，无需 rename
                     _SKIP.pop((cid, mid), None)
                     _wlog(f"  done {kind} {cid}_{mid}")
                     if kind == "pfvid":
                         _VPAUSE["fails"] = 0
-                    if kind == "pfvid":
                         st = _pfv_state(cid) or {}
                         _pfv_update(cid, vidsDone=(st.get("vidsDone") or 0) + 1)
                     else:
@@ -1748,7 +1729,9 @@ async def _worker_main():
                     task["status"] = "downloading"
                     task["progress"] = 0
                 _save_tasks()
-                msg = await _fetch_msg(cl, task["chat"], task["mid"], task.get("topic"))
+                # 取消息有界（REQ-1-1-6）：_fetch_msg 内部多路 RPC，整体封顶 90s
+                msg = await asyncio.wait_for(
+                    _fetch_msg(cl, task["chat"], task["mid"], task.get("topic")), 90)
                 out = task.get("out") or CACHE
                 os.makedirs(out, exist_ok=True)
                 # 任务名可能来自 document 属性（历史任务未消毒）：兜底 containment 校验
@@ -1760,8 +1743,16 @@ async def _worker_main():
                         _t["total"] = total
                         _t["progress"] = (cur / total) if total else 0
 
-                path = await _download_parallel(cl, msg, target, progress_callback=cb,
-                                                parts=int(os.environ.get("TGVIEW_DL_PARTS", "16")))
+                # 体量上限（REQ-1-1-6）：300KB/s 假设，地板 10 分钟天花板 40 分钟——
+                # 并行分片引擎保留（用户下载要速度），上限兜住慢链挂死；
+                # 直写 target 不变：dl 的完整性由任务状态机把关（重启中断→error，
+                # 重试覆盖），完验照旧
+                _size = _msg_size(msg) or 0
+                _cap = min(2400, max(600, _size / 300000)) if _size else 600
+                path = await asyncio.wait_for(
+                    _download_parallel(cl, msg, target, progress_callback=cb,
+                                       parts=int(os.environ.get("TGVIEW_DL_PARTS", "16"))),
+                    _cap)
                 # 完验：残件不再假 done（重试短路/浪费流量的根因）
                 _ok, _reason = _verify_media(path)
                 if not _ok:
