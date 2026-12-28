@@ -74,9 +74,12 @@ def test_e2e_manual_download_preempts_background_hard_cut_and_state_consistent(s
     wait_until(lambda: srv.TASKS[key]["status"] == "done", timeout=15, what="手动下载完成")
     assert not os.path.exists(part), "在跑后台 .part 已被硬砍删除、不转正"
     assert not srv._media_existing(CID, MID_BG)
-    # 3) 状态文件一致
-    with open(os.path.join(tmp, "downloads.json"), encoding="utf-8") as f:
-        rows = {r["id"]: r for r in json.load(f)}
+    # 3) 状态文件一致（任务收尾才 _save_tasks，等它落盘）
+    def _rows():
+        with open(os.path.join(tmp, "downloads.json"), encoding="utf-8") as f:
+            return {r["id"]: r for r in json.load(f)}
+    wait_until(lambda: _rows()[key]["status"] == "done", timeout=5, what="downloads.json 落盘 done")
+    rows = _rows()
     assert rows[key]["status"] == "done" and rows[key]["progress"] == 1
     assert os.path.getsize(rows[key]["path"]) == size_manual
     assert srv.ROADS.factory.live_count() == 3 and srv.ROADS.factory.built == 3, "始终只有 3 条连接"

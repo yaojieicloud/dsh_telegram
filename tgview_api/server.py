@@ -37,15 +37,26 @@ def main():
     if not _port_free(HOST, PORT):
         print(f"[tgview] another instance already listening on {HOST}:{PORT}, exiting", flush=True)
         sys.exit(1)
+    _app.clear_halt_reason()           # 新进程启动即消费旧标记，防陈旧 halt_reason 误触发看门狗分支
     _app._pf_load_state()
     _app.ROADS.start()                 # 3 具名槽启动各建一次、终身持有（工厂唯一造连）
     _app.EXECUTOR.start_dispatch()
+    # uvicorn Server 对象：标记停（429/内存）时由 app.HALT 钩子置 should_exit → 干净停 → 按退出码退出
+    server = uvicorn.Server(uvicorn.Config(_app.app, host=HOST, port=PORT, log_level="warning", access_log=False))
+    _app.HALT["shutdown"] = lambda: setattr(server, "should_exit", True)
+    _app.write_pid()                   # server.pid 纯整数 PID（看门狗验身用）
     print("tgview_api listening on %s:%d pid=%d cache=%s" % (HOST, PORT, os.getpid(), CACHE_REAL), flush=True)
+    code = 0
     try:
-        uvicorn.run(_app.app, host=HOST, port=PORT, log_level="warning", access_log=False)
+        server.run()
     finally:
+        code = int(_app.HALT["pending"] or 0)   # 86 = 429 标记停，87 = 内存标记停，0 = 正常/宿主停止
         _app.EXECUTOR.close()
         _app.ROADS.stop()
+        _app.remove_pid()
+    if code:
+        print("[tgview] exiting with code %d (%s)" % (code, _app.HALT["reason"]), flush=True)
+    sys.exit(code)
 
 
 if __name__ == "__main__":

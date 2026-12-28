@@ -192,10 +192,15 @@ def test_manual_download_preempts_running_background_video_deletes_part_and_stat
     assert not server._media_existing(CID, MID_BG)
     t = server.TASKS[key]
     assert t["status"] == "done" and os.path.exists(t["path"]) and t["progress"] == 1
-    # 状态文件一致：downloads.json 落盘 done
-    with open(os.path.join(tmp, "downloads.json"), encoding="utf-8") as f:
-        rows = json.load(f)
-    assert [r for r in rows if r["id"] == key][0]["status"] == "done"
+    # 状态文件一致：downloads.json 落盘 done（任务收尾的 _save_tasks 在状态更新之后，等它落盘）
+    def _file_status():
+        try:
+            with open(os.path.join(tmp, "downloads.json"), encoding="utf-8") as f:
+                return [r for r in json.load(f) if r["id"] == key][0]["status"]
+        except Exception:
+            return None
+    wait_until(lambda: _file_status() == "done", timeout=5, what="downloads.json 落盘 done")
+    assert _file_status() == "done"
 
 
 def test_manual_task_is_not_preempted_by_another_manual_task(srv):

@@ -1898,18 +1898,100 @@ def _raise_window_for_pid(pid, timeout=3.0):
         pass
 
 
-# ---------------- 三路挂接（REQ-7-1-2） ----------------
+# ---------------- 三路挂接（REQ-7-1-2）+ 标记停设施（REQ-7-1-8） ----------------
 # 旧 get_client 断线重建 / 共享 _loop 已删；连接由 roads.ConnectionFactory 唯一提供。
-# K2→K7 过渡桥：stdlib HTTP 层仍按旧写法拿"浏览路单例 + 在其 loop 上跑协程"，K7 整体迁
-# FastAPI 时端点改为 ROADS.submit 派发并删除本桥。
 
 
-def _halt_hook(reason, wait_seconds):
-    """整服务标记停（K8 接 halt_reason.json + exit 86/87；此处先落日志）。"""
-    print("[tgview] HALT reason=%s wait=%s" % (reason, wait_seconds), flush=True)
+def _atomic_json(path, obj):
+    """原子写小 JSON（tmp+replace），防半写撕坏。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
 
 
-set_halt_hook(_halt_hook)
+def write_halt_reason(reason, wait_seconds):
+    """halt_reason.json（schema 冻结 §3.3）：{reason, wait_seconds, ts}；reason ∈ rate_limit_429 | memory_limit。"""
+    doc = {"reason": reason, "wait_seconds": int(wait_seconds or 0), "ts": _time.time()}
+    _atomic_json(config.HALT_REASON_JSON, doc)
+    return doc
+
+
+def read_halt_reason():
+    try:
+        with open(config.HALT_REASON_JSON, encoding="utf-8-sig") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and d.get("reason") in ("rate_limit_429", "memory_limit"):
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def clear_halt_reason():
+    """新进程启动即消费旧标记（看门狗在上次退出后已读过；旧文件不得误触发下一次分支）。"""
+    try:
+        os.remove(config.HALT_REASON_JSON)
+    except OSError:
+        pass
+
+
+def write_pid():
+    """server.pid：纯整数 PID 文本（无 JSON/空格），供看门狗验身。"""
+    os.makedirs(config.CACHE, exist_ok=True)
+    with open(config.PID_FILE, "w", encoding="ascii") as f:
+        f.write(str(os.getpid()))
+    return os.getpid()
+
+
+def remove_pid():
+    try:
+        os.remove(config.PID_FILE)
+    except OSError:
+        pass
+
+
+def flush_progress():
+    """标记停前进度落盘：队列状态（Journal 每次迁移已原子写，这里再强制存一次）+ 下载任务。"""
+    try:
+        EXECUTOR.journal._save()
+    except Exception:
+        pass
+    try:
+        _save_tasks()
+    except Exception:
+        pass
+
+
+# 整服务标记停： roads.request_halt → 本钩子 → 写 halt_reason.json + 落盘 + 请 uvicorn 干净停；
+# 退出码由 server.py 在 uvicorn 退出后按 pending 执行（进程自身不 exec/不自拉起）
+HALT = {"pending": None, "reason": None, "shutdown": None, "notified": False}
+
+
+def halt_hook(reason, wait_seconds):
+    """整服务标记停钩子（429 连续 10 次 / 内存超限共用）。幂等：只处理第一次。"""
+    if HALT["pending"] is not None:
+        return HALT["pending"]
+    code = config.EXIT_MEMORY_LIMIT if reason == "memory_limit" else config.EXIT_RATE_LIMIT_429
+    HALT["pending"] = code
+    HALT["reason"] = reason
+    print("[tgview] HALT reason=%s wait_seconds=%s exit=%d" % (reason, wait_seconds, code), flush=True)
+    try:
+        write_halt_reason(reason, wait_seconds)
+        flush_progress()
+    except Exception as exc:
+        print("[tgview] halt bookkeeping failed: %r" % (exc,), flush=True)
+    fn = HALT["shutdown"]
+    if fn is not None:
+        try:
+            fn()
+        except Exception as exc:
+            print("[tgview] shutdown request failed: %r" % (exc,), flush=True)
+    return code
+
+
+set_halt_hook(halt_hook)
 # ---------------- 缓存队列执行核心接线（REQ-1-1-4 切换，2026-12-27） ----------------
 # 旧调度族（_queue_*/_q_* 的 walk/lane/调度线程）已删；状态机/监督者/统一执行器
 # 见 executor.py。HTTP 契约由 _queue_snapshot_v2 兼容层维持（client.js 零改动）。
