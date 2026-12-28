@@ -209,8 +209,9 @@ def test_log_rotation_50mb_and_keep_3(tmp_path, monkeypatch):
         "未发现 RotatingFileHandler 日志轮转 handler（要求 server-auto.log 等日志单文件 ≤50MB、保留 ≤3 份）")
 
     h = handlers_found[0]
-    assert h.maxBytes in (50_000_000, 50 * 1024 ** 2), f"日志单文件上限不是 50MB：maxBytes={h.maxBytes}"
-    assert 1 <= h.backupCount <= 3, f"日志保留份数应为 <=3 份，实际 backupCount={h.backupCount}"
+    # §3.8 冻结：LOG_MAX_MB=50（二进制 50×1024² 字节）、LOG_BACKUP_COUNT=3（活动文件 + 3 个备份）
+    assert h.maxBytes == 50 * 1024 ** 2, f"日志单文件上限不是冻结的 50MB（50×1024²）：maxBytes={h.maxBytes}"
+    assert h.backupCount == 3, f"日志备份份数应为冻结值 3，实际 backupCount={h.backupCount}"
 
     # 行为验证（临时缩到 32KB 上限，避免写 50MB 测试文件）
     monkeypatch.setattr(h, "maxBytes", 32 * 1024)

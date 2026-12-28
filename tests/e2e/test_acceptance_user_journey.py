@@ -136,8 +136,11 @@ def test_e2e_mixed_ui_and_download_load_never_creates_fourth_connection(e2e_env)
     # 覆盖：验收标准1（连接数 = 3，实测连接计数）/ 不变量1 / F-1（HTTP 与调度线程不另握连接）
     """
     Given: 服务运行（假 TelegramClient 工厂记录真实实例化的底层客户端总数）
-    When:  并发混合请求浏览（/messages /dialogs /channel）+ 队列查询/操作 + 下载接口（共 40 个请求）
-    Then:  整个负载过程假 TelegramClient 构造总数 <= 3（第 4 条物理连接从未被创建）。
+    When:  并发混合请求浏览（/messages /dialogs /channel）+ 队列查询/操作 + 下载接口（共 40 个请求，不注入断线重连）
+    Then:  整个负载过程假 TelegramClient **累计构造数** <= 3，且**同时活跃连接数** <= 3
+           （第 4 条物理连接从未被创建）。
+    注：D3 允许「重连 = 槽内换人」（断线重连时累计构造数会 >3，但一槽永不活两个）；本用例不注入断线，
+        故累计构造数应恰为 3，同时活跃数在任何情况下都 <= 3。
     """
     tmp_path, scenario, app_obj = e2e_env
     cid = 9502
@@ -159,18 +162,22 @@ def test_e2e_mixed_ui_and_download_load_never_creates_fourth_connection(e2e_env)
         with ThreadPoolExecutor(max_workers=12) as pool:
             codes = list(pool.map(hit, range(40)))
 
+        active_clients = [c for c in scenario.clients_created if c.is_connected()]
     assert all(c == 200 for c in codes), f"混合负载出现非 200：{set(codes)}"
     assert len(scenario.clients_created) <= 3, (
-        f"混合负载下底层客户端被创建了 {len(scenario.clients_created)} 个（硬顶 3 个）")
+        f"无重连的混合负载下底层客户端累计被创建了 {len(scenario.clients_created)} 个（应为 3，硬顶 3 个）")
+    assert len(active_clients) <= 3, f"同时活跃连接 {len(active_clients)} 条（硬顶 3 个）"
 
 
-def test_e2e_http_contract_types_and_failure_sentinel_preserved(e2e_env):
-    # 覆盖：F-8 契约冻结（路径/参数/返回形状不变）/ 设计 §3.4（哨兵 {"failed": true}、500 回 JSON、仅 additive）
+def test_e2e_http_contract_types_and_zero_cache_stale_header(e2e_env):
+    # 覆盖：F-8 契约冻结（路径/参数/返回形状不变）/ 设计 §3.4（D1/D8(g)：过期标记 = 响应头 X-Tgview-Stale: 1；
+    #        零缓存查新失败 → [] + 该头，不发 failed 哨兵；500 回 JSON）
     """
     Given: FastAPI 服务（契约从现有 server.py 基线核对：/queue、/downloads、/banned 返回 dict/list 形状）
-    When:  调用核心只读端点；并令 /messages 在本地无缓存且查新瞬时失败
+    When:  调用核心只读端点；并令 /messages 在本地零缓存且查新瞬时失败
     Then:  正常端点返回旧契约对应的 JSON 类型（/queue dict、/downloads list、/banned list）；
-           本地无缓存且查新瞬时失败时返回哨兵 {"failed": true} 或契约允许的同形状降级，绝不回 HTML 错误页。
+           零缓存 + 查新失败 → HTTP 200、body == []（JSON 数组，不是 {"failed": true} 哨兵）、
+           且响应头 X-Tgview-Stale == "1"；绝不回 HTML 错误页。
     """
     tmp_path, scenario, app_obj = e2e_env
     cid = 9503
@@ -188,7 +195,7 @@ def test_e2e_http_contract_types_and_failure_sentinel_preserved(e2e_env):
         rb = client.get("/banned")
         assert rb.status_code == 200 and isinstance(rb.json(), list), "GET /banned 应返回 JSON list"
 
-        # 本地零缓存 + 查新瞬时失败 → 哨兵 {"failed": true}（设计 §3.4 明确冻结的哨兵语义）
+        # 本地零缓存 + 查新瞬时失败 → [] + X-Tgview-Stale: 1（D8(g)，不再发 failed 哨兵）
         def transient_fail(cl, kind, info):
             if kind in ("get_messages", "iter_messages", "rpc"):
                 raise RuntimeError("模拟代理瞬时断开")
@@ -196,9 +203,11 @@ def test_e2e_http_contract_types_and_failure_sentinel_preserved(e2e_env):
 
         scenario.on_call = transient_fail
         rf = client.get("/messages", params={"id": 999999, "limit": 10})
+        assert rf.status_code == 200, f"零缓存查新失败应回 HTTP 200（实际 {rf.status_code}）：{rf.text[:200]}"
         assert rf.headers.get("content-type", "").startswith("application/json"), (
             f"瞬时失败未回 JSON（回了 HTML？）：{rf.text[:200]}")
         body = rf.json()
-        # 契约冻结：瞬时失败哨兵 {"failed": true}；若返回 list 兜底需与文档冻结项一致，这里记录并断言不破坏哨兵优先
-        assert body == {"failed": True} or isinstance(body, list), (
-            f"瞬时失败且本地无缓存时返回形状不符合契约（期望 {{'failed': true}} 哨兵）：{body}")
+        assert body == [], (
+            f"零缓存查新失败应返回空列表 []（不发 failed 哨兵、不包 envelope），实际：{body}")
+        assert rf.headers.get("x-tgview-stale") == "1", (
+            f"零缓存查新失败应带响应头 X-Tgview-Stale: 1（D1/D8(g)），实际头：{rf.headers.get('x-tgview-stale')!r}")

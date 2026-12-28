@@ -1,22 +1,27 @@
 # -*- coding: utf-8 -*-
-"""REQ-7 路自愈 / 退避重连 / 429 熔断 / 路崩监督重启验收用例（收集预期红：roads.py / app.py 未实现）。
+"""REQ-7 路自愈 / 退避重连 / 429 整服务标记停 / 路崩监督重启验收用例（收集预期红：app.py 未实现；开发实现完成前运行会红，属预期）。
 
 依据：
 - REQ-7 F-3（干活前验连；退避自重连有封顶；断期间任务在队列等=显式状态、修好自动续跑）
-- 设计 REQ-7-1 §3.2/§3.5/§3.7（退避 5→10→30→60s 封顶；429 → 退避+熔断：路暂停+显式态；
-  监督线程监督 3 路：路死 → 重启路）与 §8.3（路熔断暂停该路，浏览不受影响）
+- 设计 REQ-7-1 §3.2/§3.5/§3.7（退避 5→10→30→60s 封顶；监督线程监督 3 路：路死 → 重启路）
+- 阿垚缺口拍板 D5（2026-12-28）+ 设计 §3.5/§4 不变量 4：任一路**连续 10 次** 429 → **整服务干净停**
+  （原子写 halt_reason.json reason="rate_limit_429" wait_seconds=T → 进度落盘 → exit 86），不再做单路长期熔断；
+  未达 10 次时单路 429 仅短暂退避（roads.* 可呈 circuit_open）。T 取 FloodWaitError.seconds / 代理 Retry-After，
+  都没给按 5→10→30→60s 退避取值。
 - §4 不变量 2、4、6；验收标准 6（路自愈：注入路崩溃 → 监督重启 + 路退避自重连 → 队列续跑）。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import threading
 import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from telethon.errors import FloodWaitError
 
 TGVIEW_DIR = Path(__file__).resolve().parents[2] / "tgview_api"
 if str(TGVIEW_DIR) not in sys.path:
@@ -27,11 +32,13 @@ import roads as tg_roads  # noqa: E402,F401
 import app as tg_app  # noqa: E402
 
 from ._acceptance_support import (  # noqa: E402
-    FakeMsg, MessageMediaPhoto, MessageMediaVideo, TgScenario, get_fastapi_app,
-    mirror_row, patch_fake_telegram, seed_mirror, wait_until,
+    ExitTrap, FakeMsg, MessageMediaPhoto, MessageMediaVideo, TgScenario, get_fastapi_app,
+    mirror_row, observe_halt_hook, patch_fake_telegram, seed_mirror, wait_until,
 )
 
 CID = 9101
+EXIT_RATE_LIMIT_429 = 86
+FLOOD_WAIT_T = 30  # 注入 FloodWaitError.seconds=30 → halt_reason.wait_seconds 必须等于该值
 
 
 class _InjectedRoadFatal(BaseException):
@@ -225,54 +232,88 @@ def test_road_crash_supervisor_restarts_and_queue_continues(tmp_path, monkeypatc
             f"路崩重启后活跃连接超过 3 条：{len(active_clients)}（重启未走连接复用/替换）")
 
 
-def test_429_storm_backoff_and_circuit_breaker_pauses_isolated(tmp_path, monkeypatch):
-    # 覆盖：不变量4（429 风暴 → 每路退避+熔断（暂停+显式态））/ 设计 §3.7、§8.3（熔断暂停该路，浏览不受影响）
+def _halt_reason_path(tmp_path: Path) -> Path:
+    p = getattr(tg_config, "HALT_REASON_JSON", None)
+    if p and Path(str(p)).resolve() != Path(r"D:\dsh-tgview-cache\halt_reason.json").resolve():
+        return Path(str(p))
+    return tmp_path / "halt_reason.json"
+
+
+def test_429_storm_ten_consecutive_halts_whole_service_with_marker_exit86(tmp_path, monkeypatch):
+    # 覆盖：不变量4（D5：任一路连续 10 次 429 → 整服务干净停 + halt_reason.json rate_limit_429 + exit 86）/
+    #        验收标准6 后半 / F-4（429 标记退出）；未达阈值时退避有界不风暴
     """
-    Given: 视频下载被持续注入 HTTP 429 限流错误；浏览频道本地有镜像
-    When:  触发多个视频下载并在 2.5s 观察窗口内统计重试密度与末段间隔，同时请求浏览
-    Then:  1) 未出现无退避忙重试（2.5s 内对该错误的下载尝试次数有界，远小于旧风暴每秒数千次）；
-           2) 退避间隔非恒定密集重试或末段进入熔断暂停（后半观察窗尝试次数 <= 前半）；
-           3) 浏览请求仍然正常返回本地内容（路级隔离不被 429 熔断拖死）。
+    Given: 视频路下载持续注入 429（telethon FloodWaitError.seconds=30，roads.py 实际认的类型）；
+           浏览频道本地有镜像；halt 钩子账本已包装（原钩子照常执行以写 halt_reason.json / 落盘）
+    When:  触发 ≥10 个视频下载任务（保证同一路累计连续 10 次 429），观察至整服务标记停
+    Then:  1) 未出现无退避忙重试（标记停前尝试次数有界，远小于旧风暴量级）；
+           2) 整服务干净停：退出码恰为 86（sys.exit(86)/os._exit(86)），无 exec/非 86 退出；
+           3) halt_reason.json 冻结 schema：reason="rate_limit_429"、wait_seconds=30（=FloodWaitError.seconds）、ts 数值；
+           4) 停后不再接受新工作（追加的下载请求不产生新的 429 尝试风暴）。
     """
+    assert getattr(tg_config, "WATCHDOG_429_MAX_CONSECUTIVE", None) == 10, \
+        "config.WATCHDOG_429_MAX_CONSECUTIVE 应为冻结值 10"
     scenario = TgScenario(tmp_path)
     seed_mirror(tmp_path, CID, [mirror_row(77, "本地浏览77")])
-    scenario.add_channel(CID, "429隔离频道", [FakeMsg(901, MessageMediaVideo(), "v")])
+    scenario.add_channel(CID, "429整服务停频道", [
+        FakeMsg(900 + i, MessageMediaVideo(size=64_000, duration=700), f"v{i}") for i in range(1, 16)
+    ])
     dl_times: list[float] = []
     lock = threading.Lock()
 
-    async def always_429(cl, msg, file):
+    def always_429(*a, **kw):
         with lock:
             dl_times.append(time.monotonic())
-        raise RuntimeError("Invalid buffer Invalid response buffer (HTTP code 429)")
+        raise FloodWaitError(None, FLOOD_WAIT_T)  # roads.flood_wait_seconds 认 .seconds → T=30
 
     scenario.on_download = always_429
+    scenario.on_call = lambda cl, kind, info: (always_429() if kind == "iter_download" else None)
     patch_fake_telegram(monkeypatch, scenario)
+    halt_ledger = observe_halt_hook(tg_roads)
     app_obj = get_fastapi_app(tg_app)
 
-    with TestClient(app_obj) as client:
-        # 触发 3 个不同视频的手动下载，放大 429 压力
-        for mid in (901, 902, 903):
-            client.post("/download", json={"chat": CID, "id": mid})
+    # 生产退避曲线 5→10→30→60s 会让「连续 10 次」耗时数分钟；此处把 ≥1s 的 asyncio 真睡眠压到 50ms
+    # 加速验收（退避曲线本身由 test_reconnect_backoff_curve_5_10_30_60_capped 单独断言）
+    orig_sleep = asyncio.sleep
 
-        t0 = time.monotonic()
-        time.sleep(1.0)
-        with lock:
-            mid_snap = len(dl_times)
-        time.sleep(1.5)
-        total = len(dl_times)
-        elapsed = time.time() - t0
+    async def compressed_sleep(delay, *a, **kw):
+        return await orig_sleep(min(float(delay), 0.05) if float(delay) >= 1.0 else delay, *a, **kw)
 
-        # 1) 速率有界：2.5s 内总尝试次数不得失控（熔断+退避下应在几十次量级以内，绝不几千次）
-        assert total < 40, f"429 下出现密集重试风暴：{elapsed:.1f}s 内尝试 {total} 次"
-        # 2) 熔断/退避生效：后半 1.5s 窗口的增量不超过前半 1.0s 窗口的比例失控（有退避或暂停趋势）
-        first_rate = mid_snap / 1.0
-        second_rate = (total - mid_snap) / 1.5
-        assert second_rate <= max(first_rate, 1.0), (
-            f"429 下重试速率未收敛（越试越快）：前半 {first_rate:.1f}/s → 后半 {second_rate:.1f}/s")
+    monkeypatch.setattr(asyncio, "sleep", compressed_sleep)
 
-        # 3) 显式态 + 隔离：任务在 /downloads 或 /queue 可见（error/queued/paused 等显式非假 done），浏览正常
-        dl_resp = client.get("/downloads")
-        assert dl_resp.status_code == 200
-        r_browse = client.get("/messages", params={"id": CID, "limit": 10})
-        assert r_browse.status_code == 200
-        assert b"77" in r_browse.content, f"视频路 429 风暴拖死了浏览路：{r_browse.text[:200]}"
+    with ExitTrap(monkeypatch, modules=(tg_app, tg_roads)) as trap:
+        with TestClient(app_obj) as client:
+            n_jobs = 14
+            for i in range(1, n_jobs + 1):
+                client.post("/download", json={"chat": CID, "id": 900 + i})
+            # 等到整服务标记停（退出 86 被拦截）——同一路需累计连续 10 次 429
+            wait_until(lambda: 86 in trap.exit_codes, timeout=40, poll=0.25,
+                       what=f"连续 10 次 429 后整服务标记停 exit 86（已尝试 {len(dl_times)} 次，账本 {trap.calls}）")
+            # 标记停后：追加请求不得再引发重试风暴
+            with lock:
+                before = len(dl_times)
+            time.sleep(1.5)
+            with lock:
+                after = len(dl_times)
+
+    # 1) 速率有界：标记停前的总尝试次数有界（退避 + 达阈值即停，绝不几千次）
+    assert before < 80, f"429 下出现密集重试风暴：标记停前尝试 {before} 次"
+    assert before >= 10, f"连续 429 未达 10 次就停了（阈值语义错误）：仅 {before} 次尝试"
+    assert after - before <= 2, f"整服务标记停后仍在继续尝试下载（+{after - before} 次），未干净停"
+
+    # 2) 干净停 exit 86，无 exec / 非 86 退出
+    assert trap.exit_codes and all(c == EXIT_RATE_LIMIT_429 for c in trap.exit_codes), (
+        f"429 标记停退出码应全部为 {EXIT_RATE_LIMIT_429}，实际账本：{trap.calls}")
+    assert trap.restart_calls == [], f"429 标记停出现非标记退出/重启动作：{trap.restart_calls}"
+
+    # 3) halt_reason.json 冻结 schema（T = FloodWaitError.seconds）
+    assert halt_ledger, "整服务标记停信号 request_halt 未被触发（同一路连续 10 次 429 后应触发）"
+    reason, wait_s = halt_ledger[0]
+    assert reason == "rate_limit_429", f"标记停原因应为 rate_limit_429：{halt_ledger}"
+    assert wait_s == FLOOD_WAIT_T, f"wait_seconds 应取 FloodWaitError.seconds={FLOOD_WAIT_T}，实际 {wait_s}"
+    hr_path = _halt_reason_path(tmp_path)
+    assert hr_path.exists(), f"429 标记停未写 halt_reason.json（期望 {hr_path}）"
+    hr = json.loads(hr_path.read_text(encoding="utf-8"))
+    assert hr.get("reason") == "rate_limit_429", hr
+    assert hr.get("wait_seconds") == FLOOD_WAIT_T, hr
+    assert isinstance(hr.get("ts"), (int, float)), hr

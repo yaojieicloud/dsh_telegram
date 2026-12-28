@@ -6,11 +6,10 @@
    任何连接/下载/浏览调用只进 FakeTelegramClient，不发真实 TG 请求、不读真实 session。
 2. 临时缓存目录隔离：TGVIEW_CACHE 与模块级 CACHE 等路径常量全部指到 pytest tmp_path，
    绝不触碰 D:\\dsh-tgview-cache。
-3. 设计文档只冻结了模块名（config.py / roads.py / app.py）与 HTTP 端点契约，
-   未冻结 Python 层公开符号名（连接工厂类名、config 常量名、_Pipe 位置/签名等）。
-   本文件顶部 CANDIDATES 是唯一集中管理这些候选符号名的地方（对应报告「文档缺口清单」），
-   用例本身只断言文档承诺的行为；若开发选用的公开名不在候选表，报错信息会明确指出，
-   测试会话只需改本表一处，不需改各条用例的行为断言。
+3. 符号冻结口径（设计 REQ-7-1 §3.8，阿垚缺口拍板 D8(c)(d)(e)）：config 常量名、`ConnectionFactory`
+   （roads.py，`get_client(road)`）、`_Pipe`（app.py）、退出码 86/87、halt_reason.json schema 均已冻结，
+   用例直接按冻结名断言。其余 Python 层公开符号名（内存守护类名、自重启/通知函数名等）仍未冻结，
+   本文件顶部 CANDIDATES 只集中管理这些「未冻结」的候选名；用例只断言文档承诺的行为。
 """
 
 from __future__ import annotations
@@ -46,12 +45,9 @@ REAL_CACHE_DIR = Path(r"D:\dsh-tgview-cache")
 # 固定假会话密钥：用于「session.txt 不落日志」验收断言（非真实凭据）
 FAKE_SESSION_SECRET = "FAKE-SESSION-SECRET-DO-NOT-LOG-9f8e7d6c5b4a"
 
-# 文档未冻结的 Python 符号候选表（报告缺口 G-04 对照）
+# 文档仍未冻结的 Python 符号候选表（已冻结项：ConnectionFactory / get_client / config 常量 / _Pipe，不再列候选）
 CANDIDATES: dict[str, tuple[str, ...]] = {
-    "factory": (
-        "ConnectionFactory", "ClientFactory", "RoadConnectionFactory",
-        "RoadClientFactory", "TelegramClientFactory",
-    ),
+    "factory": ("ConnectionFactory",),
     "factory_get": (
         "get_client", "get_connection", "client_for", "connection_for",
         "acquire", "get_for_road", "client", "create_client", "connect",
@@ -63,9 +59,12 @@ CANDIDATES: dict[str, tuple[str, ...]] = {
         "RoadManager", "RoadsManager", "RoadRuntime", "RoadSupervisor",
         "RoadsRuntime", "RoadHub", "RoadRegistry",
     ),
-    "pipe": (
-        "_Pipe", "Pipe", "BoundedPipe", "BackpressurePipe",
-    ),
+    "pipe": ("_Pipe",),
+    # 整服务标记停钩子登记入口（roads.request_halt 是唯一信号入口；钩子登记名未冻结）
+    "halt_hook_setter": ("set_halt_hook", "register_halt_hook", "on_halt"),
+    "halt_request": ("request_halt",),
+    # 第 4 保险丝触发入口：同槽仍活时重复造新（未冻结，用例仅作条件性触发）
+    "factory_rebuild": ("replace", "rebuild", "_build", "build_client", "swap", "recreate"),
     "mem_guard": (
         "MemoryGuard", "MemGuard", "MemoryMonitor", "MemoryWatchdog",
     ),
@@ -404,6 +403,21 @@ class FakeTelegramClient:
         media = getattr(msg, "media", None)
         if media is not None and getattr(media, "video", None) is not None:
             size = int(getattr(media.video, "size", size) or size)
+        # 分片流路径也走 on_call 故障注入钩子（kind="iter_download"），钩子抛错即注入 429/断连等故障
+        if self.scenario.on_call:
+            res = self.scenario.on_call(self, "iter_download",
+                                        {"mid": getattr(msg, "id", 0), "offset": offset})
+            if inspect.isawaitable(res):
+                async def _wrap_gen():
+                    await res
+                    async for chunk in self._iter_bytes(size, chunk_size, request_size, offset):
+                        yield chunk
+                return _wrap_gen()
+            if res is not None:
+                async def _res_gen():
+                    for chunk in res:
+                        yield chunk
+                return _res_gen()
         return self._iter_bytes(size, chunk_size, request_size, offset)
 
     async def _iter_bytes(self, size: int, chunk_size: int, stride: int, offset: int):
@@ -495,6 +509,12 @@ def patch_fake_telegram(monkeypatch: pytest.MonkeyPatch, scenario: TgScenario) -
         "AVATARS": cd / "avatars",
         "BULK_ROOT": cd / "bulk",
         "SKILL_SESSION": scenario.session_file,
+        # 运行时标记文件（§3.3 冻结：均在缓存目录）——同样隔离到临时目录，绝不写真实 D 盘
+        "PID_FILE": cd / "server.pid",
+        "HALT_REASON_JSON": cd / "halt_reason.json",
+        "WATCHDOG_STATE_JSON": cd / "watchdog-state.json",
+        "LOG_DIR": cd,
+        "LOG_FILE": cd / "server.log",
     }
     for mod in _local_modules():
         if hasattr(mod, "TelegramClient"):
@@ -523,38 +543,30 @@ def get_fastapi_app(app_module: Any) -> FastAPI:
     pytest.fail("app.py 中未找到 FastAPI 实例（设计要求 F-8：app.py 承载 FastAPI app）")
 
 
-# ---- 响应形状辅助（处理文档未冻结的 _stale 挂载位置歧义） ----
+# ---- 响应形状辅助（D1 / D8(g)：过期标记只走 HTTP 响应头 X-Tgview-Stale: 1） ----
+
+STALE_HEADER = "x-tgview-stale"
+
+
+def is_stale_response(resp: Any) -> bool:
+    """按冻结契约判断浏览响应是否带过期标记：仅看响应头 X-Tgview-Stale: 1（additive，body 恒为 JSON 数组）。"""
+    headers = getattr(resp, "headers", {}) or {}
+    return str(headers.get(STALE_HEADER, "")).strip().lower() in ("1", "true", "yes")
+
 
 def extract_rows_and_stale(resp: Any) -> tuple[list[Any] | None, bool, Any]:
     """从 /messages 响应提取 (消息行列表, 是否 stale, 原始 payload)。
 
-    设计 §3.4 只冻结 additive '"_stale": true' 且「返回形状不变」，但现有 /messages
-    成功响应顶层是 list（不能挂 key）。此处兼容三种不破坏 client.js 读取的候选：
-      a) 响应头 X-Tgview-Stale: 1/true；
-      b) 行级 additive '_stale': true；
-      c) 顶层 dict envelope（如 {'messages': [...], '_stale': true}，供开发若采用 envelope）。
-    报告缺口 G-02 记录该未冻结点。
+    冻结契约（设计 §3.4，D1/D8(g)）：
+    - body 恒为 JSON 消息数组（本地有镜像 → 镜像数组；本地零缓存且查新失败 → 空列表 []）；
+    - 过期标记只通过 HTTP 响应头 `X-Tgview-Stale: 1` 传递，body 内不出现任何 _stale 字段；
+    - 浏览查新路径不再使用 failed 哨兵对象——若 body 是 dict（含 {"failed": true}）即契约破坏，返回 rows=None。
     """
     payload = resp.json()
-    headers = getattr(resp, "headers", {}) or {}
-    hdr_stale = str(headers.get("x-tgview-stale", "")).lower() in ("1", "true", "yes")
-    if isinstance(payload, dict):
-        if payload.get("failed") is True:
-            return None, False, payload
-        for k in ("messages", "items", "rows"):
-            if isinstance(payload.get(k), list):
-                return payload[k], bool(payload.get("_stale")) or hdr_stale, payload
-        return None, bool(payload.get("_stale")) or hdr_stale, payload
+    stale = is_stale_response(resp)
     if isinstance(payload, list):
-        row_stale = bool(payload) and all(
-            isinstance(r, dict) and r.get("_stale") is True for r in payload
-        )
-        clean_rows = [
-            {k: v for k, v in r.items() if k != "_stale"} if isinstance(r, dict) else r
-            for r in payload
-        ]
-        return clean_rows, hdr_stale or row_stale, payload
-    return None, False, payload
+        return payload, stale, payload
+    return None, stale, payload
 
 
 # ---- 内部 Python 接口适配（供少量必须直接测工厂/管线的单元验收用例调用） ----
@@ -631,17 +643,128 @@ def build_factory(roads_mod: Any, monkeypatch: pytest.MonkeyPatch) -> FactoryAda
 
 
 def find_pipe_class() -> Any:
-    """在 roads / app 中查找 _Pipe（K9 §3 允许放二者之一，位置未唯一冻结）。"""
+    """返回冻结位置的 _Pipe 类（设计 §3.8：`tgview_api/app.py` 中的 `_Pipe`；server.py 旧内嵌无上限 _Pipe 已删除）。"""
     import importlib
-    for mod_name in ("app", "roads", "server"):
+    try:
+        mod = importlib.import_module("app")
+    except ImportError as exc:
+        pytest.fail(f"app.py 未能导入，无法定位冻结的 _Pipe：{exc}")
+    for name in CANDIDATES["pipe"]:
+        if hasattr(mod, name):
+            return getattr(mod, name)
+    pytest.fail(f"app.py 中未找到冻结的 _Pipe 类（候选={list(CANDIDATES['pipe'])}）")
+
+
+class ExitTrap:
+    """观测进程级退出/自重启动作的拦截器（D5/D6 标记停验收用）。
+
+    拦截 sys.exit / os._exit / os.execv / os.execve（可选再包模块级 restart 类函数），只记录
+    被调用的标签与退出码，并抛哨兵 BaseException 终止当前调用线程——绝不真的退出或 exec 替换 pytest 进程。
+    用法：with ExitTrap(monkeypatch, modules=(app_mod, roads_mod)) as trap: ... ；trap.calls 形如
+    ["sys.exit(87)", "os._exit(86)", "os.exec", "roads.restart_self"]；trap.exit_codes 为解析出的数值退出码。
+    """
+
+    class Trapped(BaseException):
+        pass
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch | None = None, modules: tuple[Any, ...] = ()) -> None:
+        self.calls: list[str] = []
+        self.exit_codes: list[int | None] = []
+        self._mp = monkeypatch
+        self._modules = modules
+        self._saved: list[tuple[Any, str, Any]] = []
+
+    def _record(self, label: str, code: Any = None) -> None:
+        self.calls.append(label if code is None else f"{label}({code})")
         try:
-            mod = importlib.import_module(mod_name)
-        except ImportError:
-            continue
-        for name in CANDIDATES["pipe"]:
-            if hasattr(mod, name):
-                return getattr(mod, name)
-    pytest.fail(f"_Pipe 未在 roads/app/server 找到（候选={list(CANDIDATES['pipe'])}）")
+            self.exit_codes.append(int(code) if code is not None else None)
+        except (TypeError, ValueError):
+            self.exit_codes.append(None)
+
+    def _patch(self, obj: Any, name: str, fn: Any) -> None:
+        self._saved.append((obj, name, getattr(obj, name)))
+        setattr(obj, name, fn)
+
+    def __enter__(self) -> "ExitTrap":
+        trap = self
+
+        def fake_exit(code: Any = 0):
+            trap._record("sys.exit", code)
+            raise trap.Trapped()
+
+        def fake_os_exit(code: int):
+            trap._record("os._exit", code)
+            raise trap.Trapped()
+
+        def fake_exec(*a: Any):
+            trap._record("os.exec")
+            raise trap.Trapped()
+
+        def fake_kill(pid: int, sig: int):
+            if pid in (os.getpid(), 0):
+                trap._record("os.kill-self", sig)
+                raise trap.Trapped()
+            return trap._orig_kill(pid, sig)
+
+        self._patch(sys, "exit", fake_exit)
+        self._patch(os, "_exit", fake_os_exit)
+        self._patch(os, "execv", fake_exec)
+        self._patch(os, "execve", fake_exec)
+        self._orig_kill = os.kill
+        self._patch(os, "kill", fake_kill)
+        # 模块级 restart 类函数：被调用即记为「自动重启动作」（D6 禁止），不执行其函数体
+        for mod in self._modules:
+            for name in CANDIDATES["self_restart_fn"]:
+                fn = getattr(mod, name, None)
+                if callable(fn):
+                    def make_restart_wrapper(label: str):
+                        def wrapper(*a: Any, **kw: Any):
+                            trap._record(label)
+                            raise trap.Trapped()
+                        return wrapper
+                    self._patch(mod, name, make_restart_wrapper(f"{mod.__name__}.{name}"))
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        for obj, name, orig in reversed(self._saved):
+            try:
+                setattr(obj, name, orig)
+            except Exception:
+                pass
+        return exc_type is not None and issubclass(exc_type, self.Trapped)
+
+    # ---- 读取辅助 ----
+    @property
+    def restart_calls(self) -> list[str]:
+        """非标记停的退出/重启动作：exec、自杀信号、restart 函数、以及非 86/87 的退出码。"""
+        return [c for c in self.calls
+                if c.startswith(("os.exec", "os.kill-self")) or ".restart" in c or "_restart" in c
+                or (c.startswith(("sys.exit", "os._exit")) and not c.endswith("(86)") and not c.endswith("(87)"))]
+
+
+def observe_halt_hook(roads_mod: Any) -> list[tuple[str, Any]]:
+    """包装 roads 的整服务标记停钩子（唯一信号入口 request_halt → 钩子），记录 (reason, wait_seconds) 调用账本，
+    原钩子（若有）照常执行，以便 halt_reason.json / 进度落盘 / 干净停等真实行为仍被验收。返回账本 list。"""
+    ledger: list[tuple[str, Any]] = []
+    setter = None
+    for name in CANDIDATES["halt_hook_setter"]:
+        if callable(getattr(roads_mod, name, None)):
+            setter = getattr(roads_mod, name)
+            break
+    if setter is None:
+        return ledger
+    hook_attr = next((n for n in ("_HALT_HOOK", "halt_hook", "_halt_hook")
+                      if hasattr(roads_mod, n)), None)
+    orig = getattr(roads_mod, hook_attr, None) if hook_attr else None
+
+    def wrapped(reason, wait_seconds):
+        ledger.append((str(reason), wait_seconds))
+        if callable(orig):
+            return orig(reason, wait_seconds)
+        return None
+
+    setter(wrapped)
+    return ledger
 
 
 class SafeStopIntercept:

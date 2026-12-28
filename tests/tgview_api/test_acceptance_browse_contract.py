@@ -3,7 +3,8 @@
 
 依据：REQ-7 F-2（浏览在途=1 严格排队；查 TG 当前页新消息→取回更新镜像→合并本地去重按 ID 排→
 返回；查新超时 15s/失败 → 本地 + 过期标记）、F-3（断期间浏览返回本地+过期标记）、
-设计 §3.4（_stale additive、哨兵 {"failed": true}）、§4 不变量 2、3，验收标准 2。
+设计 §3.4（D1/D8(g)：过期标记 = 响应头 X-Tgview-Stale: 1，body 恒为 JSON 数组，零缓存查新失败 → [] + 该头、
+无 failed 哨兵）、§4 不变量 2、3，验收标准 2。
 """
 
 from __future__ import annotations
@@ -126,11 +127,11 @@ def test_browse_fresh_check_merge_dedup_sorted_and_updates_mirror(tmp_path, monk
 
 
 def test_browse_check_new_timeout_15s_local_stale_and_queue_continues(tmp_path, monkeypatch):
-    # 覆盖：不变量3（查新超时 15s → 本地 + _stale；队列继续下一请求）/ 验收标准2 后半 / F-2
+    # 覆盖：不变量3（查新超时 15s → 本地数组 + 响应头 X-Tgview-Stale: 1；队列继续下一请求）/ 验收标准2 后半 / F-2
     """
     Given: 本地镜像有 id=[10,11]；monkeypatch 捕获查新超时预算并令第 1 次查新超时
     When:  第 1 次请求 /messages，紧接着第 2 次正常请求 /messages
-    Then:  第 1 次查新的超时预算 <= 15s；第 1 次响应返回本地消息 10/11 且带 _stale 标记（HTTP 200）；
+    Then:  第 1 次查新的超时预算 <= 15s；第 1 次响应返回本地消息 10/11 且带响应头 X-Tgview-Stale: 1（HTTP 200）；
            第 2 次请求正常返回新合并结果（不被前一个超时请求卡死，队列继续推进）。
     """
     scenario = TgScenario(tmp_path)
@@ -172,7 +173,7 @@ def test_browse_check_new_timeout_15s_local_stale_and_queue_continues(tmp_path, 
         assert rows1 is not None, f"查新超时须返回本地缓存而非哨兵/空对象：{raw1}"
         ids1 = [row["id"] for row in rows1]
         assert 10 in ids1 and 11 in ids1, f"超时返回未包含本地缓存消息：{ids1}"
-        assert stale1 is True, f"查新超时返回本地缺少 '_stale: true'（additive 契约）：{raw1}"
+        assert stale1 is True, f"查新超时返回本地时缺少响应头 X-Tgview-Stale: 1（D1/D8(g)）：{raw1}"
 
         # 恢复查新正常：清掉 on_call 注入（后续若仍用 spy_wait_for 已只抛第 1 次）
         scenario.on_call = None
@@ -193,7 +194,7 @@ def test_browse_road_disconnected_serves_local_and_no_fourth_conn(tmp_path, monk
     """
     Given: 本地镜像有缓存；假 TG 客户端被注入断线（is_connected=False 且查新/重连持续失败）
     When:  连续发起 3 次浏览请求
-    Then:  全部返回本地缓存可读（HTTP 200、消息含本地 id，或按契约附 _stale），不抛 500；
+    Then:  全部返回本地缓存可读（HTTP 200、消息含本地 id，且带响应头 X-Tgview-Stale: 1），不抛 500；
            浏览请求未偷偷新建第 4 条底层客户端连接（clients_created <= 3）。
     """
     scenario = TgScenario(tmp_path)
@@ -217,8 +218,10 @@ def test_browse_road_disconnected_serves_local_and_no_fourth_conn(tmp_path, monk
             if rows is not None:
                 ids = [row["id"] for row in rows]
                 assert 7 in ids and 8 in ids, f"断线时未优先服务本地镜像：{ids}"
+                assert stale is True, f"断线查新失败应带响应头 X-Tgview-Stale: 1（D1）：{raw}"
             else:
-                # 本地零缓存才允许哨兵；本例有本地镜像，应返回本地
+                # 本地有镜像却未返回数组 = 契约破坏（D8(g)：零缓存+查新失败 → [] + X-Tgview-Stale 头，无哨兵；
+                # 有镜像 → 本地镜像数组 + 该头）；本例有本地镜像，必须返回本地
                 pytest.fail(f"本地有缓存却在断线时未服务本地镜像，返回：{raw}")
 
     assert len(scenario.clients_created) <= 3, (
