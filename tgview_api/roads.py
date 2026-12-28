@@ -18,6 +18,7 @@ import asyncio
 import collections
 import concurrent.futures
 import logging
+import os
 import threading
 import time
 
@@ -154,17 +155,29 @@ async def default_connect(road):
 # =====================================================================
 # 连接工厂
 # =====================================================================
+def connect_from_env():
+    """测试接缝（E2E/soak）：TGVIEW_CONNECT="module:func" 指定 async (road) -> client 的假造连函数。
+    仍经 ConnectionFactory._build 调用（唯一造连处不变），只替换注入的实现；未设置返回 None。"""
+    spec = os.environ.get("TGVIEW_CONNECT")
+    if not spec or ":" not in spec:
+        return None
+    mod_name, _, fn = spec.partition(":")
+    import importlib
+    return getattr(importlib.import_module(mod_name), fn)
+
+
 class ConnectionFactory:
     """3 具名单例槽；全代码库唯一造连处。
 
-    可注入 connect_fn（默认 default_connect）与 alert（默认 ERROR 日志），供单测 Mock。
+    可注入 connect_fn（默认 default_connect，或环境变量 TGVIEW_CONNECT 测试接缝）与 alert（默认 ERROR 日志），
+    供单测 Mock。
     """
 
     def __init__(self, connect_fn=None, alert=None):
         self._slots = {r: None for r in ROADS}
         self._broken = set()
         self._lock = threading.RLock()
-        self._connect = connect_fn or default_connect
+        self._connect = connect_fn or connect_from_env() or default_connect
         self._alert = alert or self._default_alert
         self.halted = set()          # 被保险丝停掉的槽（路状态 → halted）
         self.alerts = []             # 告警留痕（测试 / 面板）
@@ -779,6 +792,9 @@ class RoadManager:
         self._reg_lock = threading.Lock()
         self._video_registered = set()
         self._reg_order = collections.deque()
+        # 执行器私有 loop（不握连接）随管理器构造即建：app.py 导入期 EXECUTOR = QueueExecutor(loop=ROADS.aux_loop)
+        # 就要拿到有效 loop，不能等 start()。_start_aux_loop 幂等，start() 再调是 no-op。
+        self._start_aux_loop()
 
     # ---- 门控（只拦两条缓存路 imgtxt / video 的后台任务；浏览路不受 /queue stop 影响） ----
     def _bg_gated(self, road):
@@ -843,6 +859,8 @@ class RoadManager:
 
     # ---- 执行器用私有 loop（不握连接） ----
     def _start_aux_loop(self):
+        if self._aux_loop is not None:
+            return
         loop = asyncio.new_event_loop()
         self._aux_loop = loop
         self._aux_thread = threading.Thread(target=loop.run_forever, daemon=True, name="tgv-exec-loop")

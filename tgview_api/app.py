@@ -847,7 +847,10 @@ def _ffprobe_bin():
 
 
 def _verify_media(path):
-    """返回 (ok, reason)。视频走 ffprobe；图片只查非空。"""
+    """返回 (ok, reason)。视频走 ffprobe；图片只查非空。
+    测试接缝：TGVIEW_VERIFY=lenient 跳过 ffprobe（E2E/soak 假视频是零字节，只验转正逻辑）。"""
+    if os.environ.get("TGVIEW_VERIFY") == "lenient":
+        return (os.path.exists(path) and os.path.getsize(path) > 0), "empty"
     try:
         sz = os.path.getsize(path)
     except OSError:
@@ -2227,6 +2230,10 @@ async def _queue_list_topics(client, peer):
             if not getattr(t, "hidden", False)]
 
 
+# 测试接缝：TGVIEW_FAST_PACE=1 → 人肉节奏归零（E2E/soak 快跑排水）；不设则保留生产 pacing。
+_FAST_PACE = os.environ.get("TGVIEW_FAST_PACE", "") == "1"
+_pace_kw = ({"pace_img": (0.0, 0.0), "pace_vid": (0.0, 0.0), "pace_page": (0.0, 0.0)}
+            if _FAST_PACE else {})
 EXECUTOR = QueueExecutor(
     loop=ROADS.aux_loop,
     journal_path=QUEUE_JSON,
@@ -2238,6 +2245,7 @@ EXECUTOR = QueueExecutor(
     list_topics=_queue_list_topics,
     verify=_verify_media,
     banned=lambda cid: int(cid) in _banned(),
+    **_pace_kw,
 )
 
 
@@ -2256,6 +2264,9 @@ def _queue_snapshot_v2():
                           ("ts", "scanned", "invalid", "deleted", "bytes_freed")}
                          if rep else None)
     snap.update(_queue_frozen_fields())
+    # 附加诊断（不改冻结字段）：三路连接健康/队列深度/真重连计数/连续 429——soak 读真重连数，
+    # 面板可用于连接健康展示；client.js 忽略未知键，零改动。
+    snap["roads_info"] = ROADS.info()
     return snap
 
 

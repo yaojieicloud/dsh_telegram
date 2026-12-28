@@ -29,7 +29,8 @@ MEM_COMMIT_LIMIT_BYTES = MEM_COMMIT_LIMIT_GIB * 1024 ** 3
 LOG_MAX_BYTES = LOG_MAX_MB * 1024 ** 2
 
 # ---- 项目基础常量（集中存放） ----
-PORT = 35999
+# 端口默认 35999；E2E/soak 用临时端口（TGVIEW_PORT 覆盖，不影响冻结表）
+PORT = int(os.environ.get("TGVIEW_PORT") or 35999)
 HOST = "127.0.0.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL_SESSION = r"C:\Users\Yaojie\.dsh\skills\tg-download\session.txt"
