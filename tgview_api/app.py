@@ -8,6 +8,9 @@
 连接：roads.ConnectionFactory 唯一造连（imgtxt / video / browse 三路），本模块不直接建连。
 """
 import asyncio
+import collections
+import logging
+import logging.handlers
 import hashlib
 import json
 import os
@@ -194,6 +197,7 @@ def _safe_target(out, name, fallback):
 
 
 # 下载写锁：同目标路径的并发写串行化（/avatar、thumb_path 同 key 交错写）
+# 容器有界（REQ-7-1-9）：超过 DL_LOCKS_CAP 时淘汰最旧的空闲锁，正在持有的锁不淘汰
 _DL_LOCKS = {}
 _DL_LOCKS_GATE = threading.Lock()
 
@@ -202,6 +206,9 @@ def _dl_lock_for(path):
     with _DL_LOCKS_GATE:
         lk = _DL_LOCKS.get(path)
         if lk is None:
+            if len(_DL_LOCKS) >= config.DL_LOCKS_CAP:
+                for k in [k for k, v in _DL_LOCKS.items() if not v.locked()][:len(_DL_LOCKS) - config.DL_LOCKS_CAP + 1]:
+                    _DL_LOCKS.pop(k, None)
             lk = _DL_LOCKS[path] = threading.Lock()
         return lk
 
@@ -577,7 +584,8 @@ def _manifest_mids(root):
     return mids
 
 
-_BULK_INDEX_MEM = {"t": 0.0, "map": {}}
+_BULK_INDEX_MEM = {"t": 0.0, "map": {}, "dir_keys": {}}
+_BULK_DIR_MTIMES = {}                 # 目录 mtime 快照：增量刷新只重扫变化过的目录
 _TITLE_CID_MEM = {}
 _BULK_INDEX_LOCK = threading.Lock()
 _BULK_INDEX_STARTED = [False]
@@ -596,65 +604,120 @@ def _title_cid_map():
     return title_cid
 
 
+def _bulk_scan_dir(dirpath, fnames, title_cid, out):
+    """单个 bulk 目录入索引（manifest 链接 + 文件名兜底），返回本目录贡献的 key 集合。"""
+    keys = set()
+    rel = os.path.relpath(dirpath, BULK_ROOT)
+    chan = rel.split(os.sep)[0] if rel and rel != "." else ""
+    cid = title_cid.get(chan)
+    if "manifest.json" in fnames:
+        try:
+            with open(os.path.join(dirpath, "manifest.json"), encoding="utf-8") as f:
+                man_entries = json.load(f)
+        except Exception:
+            man_entries = []
+        for x in man_entries:
+            m = re.match(r"t\.me/c/(\d+)/(\d+)$", str(x.get("link") or ""))
+            if not m or not x.get("file"):
+                continue
+            p = os.path.join(dirpath, x["file"])
+            try:
+                if os.path.getsize(p) > 0:
+                    k = (int(m.group(1)), int(m.group(2)))
+                    out[k] = p
+                    keys.add(k)
+            except OSError:
+                pass
+    if cid:
+        for fn in fnames:
+            fm = re.match(r"^(\d+)_", fn)
+            if not fm:
+                continue
+            p = os.path.join(dirpath, fn)
+            try:
+                sz = os.path.getsize(p)
+            except OSError:
+                continue
+            if sz <= 0:
+                continue
+            key = (cid, int(fm.group(1)))
+            old = out.get(key)
+            if old is None or sz > _safe_size(old):
+                out[key] = p
+            keys.add(key)
+    return keys
+
+
 def _bulk_index_build():
-    """后台重建 bulk 索引。请求路径绝不现算：_loop 忙于 AES 解密时，
+    """全量重建 bulk 索引（首启 / 索引被清空时）。请求路径绝不现算：
     请求线程同步 walk+getsize 19k 文件会被饿 10 多秒（实测首条 17s、次条 0.01s）。"""
     out = {}
+    dir_keys = {}
     title_cid = _title_cid_map()
     global _TITLE_CID_MEM
     _TITLE_CID_MEM = dict(title_cid)
     if os.path.isdir(BULK_ROOT):
         for dirpath, _dirnames, fnames in os.walk(BULK_ROOT):
-            # 文件名兜底：不依赖 manifest（2026-12-26 空跑覆写事故）
-            rel = os.path.relpath(dirpath, BULK_ROOT)
-            chan = rel.split(os.sep)[0] if rel and rel != "." else ""
-            cid = title_cid.get(chan)
-            if "manifest.json" not in fnames:
-                man_entries = []
-            else:
-                try:
-                    with open(os.path.join(dirpath, "manifest.json"), encoding="utf-8") as f:
-                        man_entries = json.load(f)
-                except Exception:
-                    man_entries = []
-            for x in man_entries:
-                m = re.match(r"t\.me/c/(\d+)/(\d+)$", str(x.get("link") or ""))
-                if not m or not x.get("file"):
-                    continue
-                p = os.path.join(dirpath, x["file"])
-                try:
-                    if os.path.getsize(p) > 0:
-                        out[(int(m.group(1)), int(m.group(2)))] = p
-                except OSError:
-                    pass
-            if cid:
-                for fn in fnames:
-                    fm = re.match(r"^(\d+)_", fn)
-                    if not fm:
-                        continue
-                    p = os.path.join(dirpath, fn)
-                    try:
-                        sz = os.path.getsize(p)
-                    except OSError:
-                        continue
-                    if sz <= 0:
-                        continue
-                    key = (cid, int(fm.group(1)))
-                    old = out.get(key)
-                    if old is None or sz > _safe_size(old):
-                        out[key] = p
+            ks = _bulk_scan_dir(dirpath, fnames, title_cid, out)
+            dir_keys[dirpath] = ks
+            try:
+                _BULK_DIR_MTIMES[dirpath] = os.stat(dirpath).st_mtime
+            except OSError:
+                pass
     with _BULK_INDEX_LOCK:
         _BULK_INDEX_MEM["t"] = _time.time()
         _BULK_INDEX_MEM["map"] = out
+        _BULK_INDEX_MEM["dir_keys"] = dir_keys
+
+
+def _bulk_index_incremental():
+    """增量刷新（REQ-7-1-9，替代 60s 全量 walk）：只重扫 mtime 变化过的目录，
+    未变化目录不 getsize；目录被删则移除其条目。索引为空（首启/被清）时退化为全量。"""
+    with _BULK_INDEX_LOCK:
+        cur = dict(_BULK_INDEX_MEM["map"])
+        dir_keys = {k: set(v) for k, v in (_BULK_INDEX_MEM.get("dir_keys") or {}).items()}
+    if not cur and os.path.isdir(BULK_ROOT) and any(os.scandir(BULK_ROOT)):
+        _bulk_index_build()
+        return "full"
+    title_cid = dict(_TITLE_CID_MEM or _title_cid_map())
+    changed = False
+    seen = set()
+    if os.path.isdir(BULK_ROOT):
+        for dirpath, _dirnames, fnames in os.walk(BULK_ROOT):
+            seen.add(dirpath)
+            try:
+                mt = os.stat(dirpath).st_mtime
+            except OSError:
+                continue
+            if _BULK_DIR_MTIMES.get(dirpath) == mt:
+                continue
+            # 目录变了：先撤掉旧条目再重扫
+            for k in dir_keys.get(dirpath, ()):
+                cur.pop(k, None)
+            dir_keys[dirpath] = _bulk_scan_dir(dirpath, fnames, title_cid, cur)
+            _BULK_DIR_MTIMES[dirpath] = mt
+            changed = True
+    for gone in [d for d in dir_keys if d not in seen]:
+        for k in dir_keys.pop(gone, ()):
+            cur.pop(k, None)
+        _BULK_DIR_MTIMES.pop(gone, None)
+        changed = True
+    if changed:
+        with _BULK_INDEX_LOCK:
+            _BULK_INDEX_MEM["t"] = _time.time()
+            _BULK_INDEX_MEM["map"] = cur
+            _BULK_INDEX_MEM["dir_keys"] = dir_keys
+    return "incremental" if changed else "unchanged"
 
 
 def _bulk_index_refresh_loop():
+    _bulk_index_build()
     while True:
+        _time.sleep(60)
         try:
-            _bulk_index_build()
+            _bulk_index_incremental()
         except Exception:
             pass
-        _time.sleep(60)
 
 
 def _bulk_index():
@@ -1377,6 +1440,22 @@ _WLOG = os.path.join(CACHE, "worker-log.txt")
 _WLOG_MAX = 2 * 1024 * 1024
 # 被看门狗踢掉的 mid：{tries, kind}；tries<3 自愈线程会重新排队，3 次封顶不再试
 _SKIP = {}
+# 容器有界（REQ-7-1-9）：超过 SKIP_CAP 时按插入顺序淘汰最旧条目
+_SKIP_ORDER = collections.deque()
+
+
+def _skip_bounded():
+    while len(_SKIP) > config.SKIP_CAP:
+        old = _SKIP_ORDER.popleft() if _SKIP_ORDER else next(iter(_SKIP))
+        _SKIP.pop(old, None)
+
+
+def _skip_note(key, kind):
+    _e = _SKIP.get(key) or {}
+    if key not in _SKIP:
+        _SKIP_ORDER.append(key)
+    _SKIP[key] = {"kind": kind, "tries": _e.get("tries", 0) + 1}
+    _skip_bounded()
 # 视频熔断：节点掐大传输时连卡 3 次就暂停视频队列 10 分钟，别空转烧队列
 _VPAUSE = {"until": 0.0, "fails": 0}
 
@@ -1690,7 +1769,7 @@ async def _job_pf_media(cl, cid, mid, kind):
     except TimeoutError as exc:
         _wlog(f"  idle-skip {kind} {cid}_{mid}: {exc}"[:120])
         _e = _SKIP.get(sk) or {}
-        _SKIP[sk] = {"kind": kind, "tries": _e.get("tries", 0) + 1}
+        _skip_note(sk, kind)
         if kind == "pfvid":
             _VPAUSE["fails"] += 1
             if _VPAUSE["fails"] >= 3:
@@ -1992,6 +2071,27 @@ def halt_hook(reason, wait_seconds):
 
 
 set_halt_hook(halt_hook)
+
+
+# ---------------- 日志轮转（REQ-7-1-9） ----------------
+def setup_logging():
+    """Python 自管 RotatingFileHandler：LOG_FILE（缓存目录 server.log），maxBytes = LOG_MAX_MB×1024²，
+    backupCount = LOG_BACKUP_COUNT（活动 + 3 备份）；stdout 照打（→ server-auto.log，由 index.js 拉起时切分）。"""
+    root = logging.getLogger()
+    if any(isinstance(h, logging.handlers.RotatingFileHandler) and getattr(h, "baseFilename", "") == os.path.abspath(config.LOG_FILE)
+           for h in root.handlers):
+        return None
+    os.makedirs(config.LOG_DIR, exist_ok=True)
+    h = logging.handlers.RotatingFileHandler(config.LOG_FILE, maxBytes=config.LOG_MAX_BYTES,
+                                             backupCount=config.LOG_BACKUP_COUNT, encoding="utf-8")
+    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    root.addHandler(h)
+    if root.level == logging.NOTSET or root.level > logging.INFO:
+        root.setLevel(logging.INFO)
+    logging.getLogger("tgview").setLevel(logging.INFO)     # 服务自身日志不受 root 级别影响
+    for noisy in ("telethon", "asyncio", "uvicorn.access", "PIL"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    return h
 # ---------------- 缓存队列执行核心接线（REQ-1-1-4 切换，2026-12-27） ----------------
 # 旧调度族（_queue_*/_q_* 的 walk/lane/调度线程）已删；状态机/监督者/统一执行器
 # 见 executor.py。HTTP 契约由 _queue_snapshot_v2 兼容层维持（client.js 零改动）。
@@ -2330,11 +2430,28 @@ def _dbg_append(body):
             f.write(json.dumps(body, ensure_ascii=False) + "\n")
 
 
-def _signal_stream_fill(key, ok):
-    with _FILL_LOCK:
-        fill = _FILLS.get(key)
-    if fill is not None:
-        fill["event"].set()
+# 在线并发流闸门（REQ-7-1-9）：同时播放/填充 ≤ STREAM_MAX_CONCURRENCY（每路管道 ≈16 MiB，合计 ≤32 MiB）
+_STREAM_SEM = threading.BoundedSemaphore(config.STREAM_MAX_CONCURRENCY)
+
+
+class _StreamSlot:
+    """acquire(timeout) 失败抛 TimeoutError → 端点回 503 JSON；with 用法自动释放。"""
+
+    def __init__(self, timeout=30):
+        self.timeout = timeout
+        self.held = False
+
+    def __enter__(self):
+        self.held = _STREAM_SEM.acquire(timeout=self.timeout)
+        if not self.held:
+            raise TimeoutError("too many concurrent streams")
+        return self
+
+    def __exit__(self, *a):
+        if self.held:
+            _STREAM_SEM.release()
+            self.held = False
+        return False
 
 
 def _fill_stream_cache(cid, mid, key):
@@ -2343,6 +2460,12 @@ def _fill_stream_cache(cid, mid, key):
     meta_path = cache_path + ".meta"
     part_path = cache_path + ".part"
     ok = False
+    slot = _StreamSlot(timeout=595)
+    try:
+        slot.__enter__()                       # 在线并发流闸门：等不到就告诉等待者失败（回落全量流）
+    except TimeoutError:
+        _signal_stream_fill(key, False)
+        return
     try:
         if os.path.exists(cache_path) and os.path.exists(meta_path):
             try:
@@ -2384,7 +2507,16 @@ def _fill_stream_cache(cid, mid, key):
         except OSError:
             pass
     finally:
+        slot.__exit__()
         _signal_stream_fill(key, ok)
+
+
+def _signal_stream_fill(key, ok):
+    """通知 seek 等待者并释放登记项（容器有界：完成即出队，不再无界驻留）。"""
+    with _FILL_LOCK:
+        fill = _FILLS.pop(key, None)
+    if fill is not None:
+        fill["event"].set()
 
 
 # ===================== 以下为 FastAPI 层 =====================
@@ -3131,6 +3263,11 @@ def get_stream(request: Request, chat: int, id: int, topic: str | None = None):
         size = media.document.size
     pipe = _Pipe()
     part_path = cache_path + ".part"
+    slot = _StreamSlot(timeout=30)
+    try:
+        slot.__enter__()                       # 在线并发流 ≤ STREAM_MAX_CONCURRENCY
+    except TimeoutError:
+        return _err("too many concurrent streams", 503)
     cf = open(part_path, "wb")
 
     def _produce():
@@ -3154,6 +3291,7 @@ def get_stream(request: Request, chat: int, id: int, topic: str | None = None):
         finally:
             # 读侧退出（含客户端断开）：让写侧解阻；落盘残件按体量校验决定转正/丢弃
             pipe.abort()
+            slot.__exit__()
             try:
                 cf.close()
             except Exception:
@@ -3198,6 +3336,8 @@ def _serve_stream_range(request, cid, mid, seek):
     with _FILL_LOCK:
         fill = _FILLS.get(key)
         if fill is None:
+            if len(_FILLS) >= config.FILLS_CAP:          # 容器上限：淘汰最旧登记项
+                _FILLS.pop(next(iter(_FILLS)), None)
             fill = {"event": threading.Event()}
             _FILLS[key] = fill
             kick = True
@@ -3466,6 +3606,7 @@ async def post_cached_delete(request: Request):
         pass
     _BULK_INDEX_MEM["t"] = 0.0
     _BULK_INDEX_MEM["map"] = {}
+    _BULK_INDEX_MEM["dir_keys"] = {}       # 下次增量刷新发现索引为空 → 全量重建
     return _json({"ok": True, "moved": dst})
 
 

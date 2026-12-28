@@ -38,6 +38,7 @@ def main():
         print(f"[tgview] another instance already listening on {HOST}:{PORT}, exiting", flush=True)
         sys.exit(1)
     _app.clear_halt_reason()           # 新进程启动即消费旧标记，防陈旧 halt_reason 误触发看门狗分支
+    _app.setup_logging()               # Python 自管轮转日志（server.log 50MB×3 备份）
     _app._pf_load_state()
     _app.ROADS.start()                 # 3 具名槽启动各建一次、终身持有（工厂唯一造连）
     _app.EXECUTOR.start_dispatch()
