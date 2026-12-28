@@ -217,6 +217,36 @@ def _verify_default(path):
         return False, "stat-fail"
 
 
+def _sniff_ext(path):
+    """内容魔数 → 扩展名（TG 常见媒体格式），识别不了返回 ""。
+    telethon 会保留 .part 后缀不补真扩展；补名靠这里，
+    真扩展名还决定完验走不走 ffprobe（.part 会被放行）。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return ""
+    if head[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if head[:4] == b"GIF8":
+        return ".gif"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return ".mkv"
+    if head[4:8] == b"ftyp":
+        return ".mp4"
+    if head[4:8] == b"qt  ":
+        return ".mov"
+    if head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return ".avi"
+    if head[:4] == b"\x30\x26\xb2\x75":
+        return ".wmv"
+    if head[:3] == b"FLV":
+        return ".flv"
+    return ""
+
+
 def _promote(actual, base):
     """校验通过后的原子转正：part → base+ext。"""
     ext = os.path.splitext(actual)[1].lower()
@@ -239,9 +269,11 @@ async def download_media_unified(client, msg, base, *, verify=None, idle_timeout
     """L3 统一下载执行器。
 
     存在即跳过（幂等）→ 写 {base}.part → 体量上限 + 字节级 idle 看门狗 →
-    完整性校验 → 原子转正。失败/中断清残件（坏文件不转正为"已缓存"）。
-    telethon 下载会自动补扩展名（base.part → base.part.jpg），监控与转正
-    都按候选族处理。on_progress 在字节增长时回调（集成层用来刷心跳）。
+    嗅探补名 → 完整性校验 → 原子转正。失败/中断清残件（坏文件不转正为"已缓存"）。
+    telethon 对带扩展名的路径原样保留（base.part 不会变成 base.part.jpg），
+    所以按内容嗅探补真扩展名再校验——否则 .part 会绕过 ffprobe 完验，
+    转正后还是个没扩展名的文件（按扩展名过滤的下游面看不见它）。
+    监控与转正都按候选族处理。on_progress 在字节增长时回调（集成层用来刷心跳）。
     """
     existing = _existing_any(base)
     if existing:
@@ -298,6 +330,19 @@ async def download_media_unified(client, msg, base, *, verify=None, idle_timeout
     if not actual:
         _remove_parts(base)
         raise IOError("下载无产物")
+    # telethon 对带扩展名的路径原样保留（base.part 不会补成真扩展）：
+    # 先按内容嗅探补名再校验——否则按扩展名过滤的下游面看不见文件，
+    # 完验也会被 .part 放行（ffprobe 不跑）。识别不了就维持现状，不硬补。
+    if os.path.splitext(actual)[1].lower() in (".part", ""):
+        ext = _sniff_ext(actual)
+        if ext and ext in MEDIA_EXTS:
+            named = base + ext
+            if not os.path.exists(named):
+                try:
+                    os.replace(actual, named)
+                    actual = named
+                except OSError:
+                    pass
     ok, reason = (verify or _verify_default)(actual)
     if not ok:
         _remove_parts(base)
@@ -1143,7 +1188,9 @@ class QueueExecutor:
                 path = await download_media_unified(
                     client, m, base, verify=self.verify,
                     idle_timeout=self.idle_timeout, poll=2.0,
-                    on_progress=lambda: self.journal.touch_hb(qid))
+                    # 注意：download_media_unified 回调带字节数参数（on_progress(sz)），
+                    # lambda 必须收参——0 参 lambda 会 TypeError 被吞，下载期心跳断档
+                    on_progress=lambda *_a: self.journal.touch_hb(qid))
                 sz = os.path.getsize(path) if path else 0
                 self.journal.unit_done(qid, "vids" if is_video else "imgs")
                 self._log("[%s] %s · 缓存完成（%s）" % (m.id, title[:24], _fmt_sz(sz)))

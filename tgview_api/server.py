@@ -1432,12 +1432,18 @@ async def _download_parallel(client, msg, target, progress_callback=None, parts=
 
     media = getattr(msg, "media", None)
     if not isinstance(media, _types.MessageMediaDocument) or not media.document:
-        return await client.download_media(msg, file=target, progress_callback=progress_callback)
+        path = await client.download_media(msg, file=target, progress_callback=progress_callback)
+        if not path:
+            raise IOError("下载无产物（消息无媒体或类型不支持）")
+        return path
     doc = media.document
     size = int(getattr(doc, "size", 0) or 0)
     part_size = 256 * 1024
     if size < part_size * 2 or not size:
-        return await client.download_media(msg, file=target, progress_callback=progress_callback)
+        path = await client.download_media(msg, file=target, progress_callback=progress_callback)
+        if not path:
+            raise IOError("下载无产物（消息无媒体或类型不支持）")
+        return path
     location = InputDocumentFileLocation(
         id=doc.id, access_hash=doc.access_hash, file_reference=doc.file_reference, thumb_size="")
     msg_data = (msg.input_chat, msg.id) if getattr(msg, "input_chat", None) else None
@@ -1452,16 +1458,19 @@ async def _download_parallel(client, msg, target, progress_callback=None, parts=
     write_lock = asyncio.Lock()
 
     async def _part(idx):
-        offset = idx * part_size
+        # stride 方案：lane idx 负责分片 idx、idx+nparts、idx+2*nparts…
+        # 第 k 片的文件位置 = (idx + k*nparts)*part_size —— 与 _stream_parallel_head 对齐；
+        # 不能按连续偏移写（那样分片互相覆盖、整文件打乱，ffprobe 完验必炸）
+        k = 0
         try:
             async for chunk in client._iter_download(
-                    location, offset=offset, stride=part_size * nparts,
+                    location, offset=idx * part_size, stride=part_size * nparts,
                     chunk_size=part_size, request_size=part_size,
                     file_size=size, msg_data=msg_data):
                 async with write_lock:
-                    f.seek(offset)
+                    f.seek((idx + k * nparts) * part_size)
                     f.write(chunk)
-                    offset += len(chunk)
+                    k += 1
                     written[0] += len(chunk)
                     if progress_callback:
                         try:
@@ -1732,6 +1741,9 @@ async def _worker_main():
                 # 取消息有界（REQ-1-1-6）：_fetch_msg 内部多路 RPC，整体封顶 90s
                 msg = await asyncio.wait_for(
                     _fetch_msg(cl, task["chat"], task["mid"], task.get("topic")), 90)
+                # 取不到就明说：以前 None 一路漏到 _verify_media 的 getsize 才炸 TypeError
+                if msg is None:
+                    raise IOError("消息取不到（mid=%s 不存在、无媒体或无权限）" % task["mid"])
                 out = task.get("out") or CACHE
                 os.makedirs(out, exist_ok=True)
                 # 任务名可能来自 document 属性（历史任务未消毒）：兜底 containment 校验
@@ -3476,7 +3488,25 @@ class Handler(BaseHTTPRequestHandler):
                 if st in ("queued", "downloading"):
                     self._send({"task": existing})
                     return
-            msg = call(_fetch_msg(client, cid, mid, body.get("topic")), 20)
+            try:
+                msg = call(_fetch_msg(client, cid, mid, body.get("topic")), 20)
+            except Exception:
+                # 取消息超时/报错（如逐话题扫描找不到）：同等取不到——
+                # 直接落一条说人话的 error 任务，别让 worker 再扫一遍话题
+                msg = None
+            if msg is None:
+                t = {
+                    "id": key, "chat": cid, "mid": mid, "name": f"{key}.mp4",
+                    "out": out or "", "status": "error", "progress": 0,
+                    "done": 0, "total": 0, "path": "", "size": 0,
+                    "message": "消息取不到（mid=%s 不存在、无媒体、无权限或话题扫描超时）" % mid,
+                    "created": _time.time(), "duration": None, "w": None, "h": None,
+                    "title": "", "topic": None, "topic_title": None,
+                }
+                TASKS[key] = t
+                _save_tasks()
+                self._send({"task": t})
+                return
             name = f"{key}.mp4"
             media = getattr(msg, "media", None)
             mk = type(media).__name__ if media is not None else ""

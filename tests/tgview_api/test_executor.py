@@ -534,5 +534,55 @@ class TestUnifiedDownloader(unittest.TestCase):
                           if p.startswith("104_")], [])
 
 
+    def test_part_suffix_gets_sniffed_extension(self):
+        """【回归：真机 5632732903_1346 教训】telethon 对 base+".part" 原样保留
+        （splitext 非空即不补），不像本文件 FakeClient 那样补 .jpg。
+        嗅探补名 + 完验必须落在真扩展上（.part 会绕过 ffprobe）。"""
+        base = os.path.join(self.tmp, "d", "105_嗅探")
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+        jpeg = b"\xff\xd8\xff\xe0" + b"j" * 2048
+
+        class KeepsPartClient:
+            def __init__(self):
+                self.written = []
+
+            async def download_media(self, msg, file=None, **kw):
+                # telethon 语义：路径已有扩展名 → 原样写进 file 本身
+                with open(file, "wb") as f:
+                    f.write(jpeg)
+                self.written.append(file)
+                return file
+
+        client = KeepsPartClient()
+        seen = []
+
+        def verify(p):
+            seen.append(p)
+            return (True, "")
+
+        got = self._run(download_media_unified(
+            client, FakeMsg(105, MessageMediaPhoto()), base, verify=verify))
+        self.assertEqual(got, base + ".jpg")          # 转正名带真扩展
+        self.assertTrue(os.path.exists(base + ".jpg"))
+        self.assertFalse(os.path.exists(base))         # 不留无扩展名件
+        self.assertEqual(seen, [base + ".jpg"])        # 完验跑在真扩展上
+        self.assertEqual(client.written, [base + ".part"])
+
+    def test_unsniffable_content_keeps_old_behavior(self):
+        """识别不了的内容不硬补名：维持无扩展名落盘（_existing_any 裸名候选兜住）。"""
+        base = os.path.join(self.tmp, "d", "106_未知")
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+
+        class UnknownClient:
+            async def download_media(self, msg, file=None, **kw):
+                with open(file, "wb") as f:
+                    f.write(b"\x00\x01\x02\x03" * 512)
+                return file
+
+        got = self._run(download_media_unified(
+            UnknownClient(), FakeMsg(106, None), base))
+        self.assertEqual(got, base)  # 无扩展名（与修复前行为一致，不炸）
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
