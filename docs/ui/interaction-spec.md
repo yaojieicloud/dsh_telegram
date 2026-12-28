@@ -6,10 +6,10 @@
 
 ## 1. 目标与分期
 
-把 Telegram 的核心浏览体验复刻进 DSH：分组、频道列表、频道信息、消息流；媒体消息接 `tg-download` 技能下载。
+把 Telegram 的核心浏览体验复刻进 DSH：分组、频道列表、频道信息、消息流；媒体消息经本地桥接服务（server.py）下载，登录态复用 `tg-download` 技能的 session。
 
 - **P1（本稿主体）**：三栏壳 + 只读浏览：分组栏、频道/会话列表、频道信息面板、消息流渲染（视频卡/图片格/文字/引用块）。数据先接真实 MTProto（host 桥接服务）。
-- **P2**：下载结合：媒体卡悬浮"下载"按钮 → host 桥接调 `tg-download` 脚本 → 进度回显到卡片与消息流。
+- **P2**：下载结合：媒体卡悬浮"下载"按钮 → client.js 直连本地桥接 `POST /download` → server.py 建下载任务（`TASKS` + `downloads.json`）入全局 `_q`，由保留的 5×`_worker_main` worker（各自独立 loop + telethon client）走 `_download_parallel` 并行分片下载（统一体量上限 `min(2400, max(600, size/300000))` + `_verify_media` 完验）→ 前端轮询 `/downloads` 把进度回显到卡片与消息流（不再调 `tg-download` 脚本）。
 - **P3（按需）**：播放（VLC/本地播放器跳转）、媒体查看器、搜索频道内消息、未读同步。
 
 ## 2. 入口与挂载
@@ -48,19 +48,22 @@
 1. 进入插件 → 拉分组（folders）+ 会话列表（dialogs）→ 默认选中"所有聊天"。
 2. 点分组 → 列表过滤；点会话 → 选中态 + 清角标 + 拉该会话消息流。
 3. 搜索框 → 过滤当前列表（P3 扩展为频道内搜索）。
-4. 视频卡悬浮 → 出现下载按钮 → 点击 → 桥接调 `tg-download <t.me/c/...链接> --out <目录>` → 卡片显示进度 → 完成后显示已下载标记。
+4. 视频卡悬浮 → 出现下载按钮 → 点击 → client.js 直连桥接 `POST /download`（JSON body：`chat` + `id` + `out`，可选 `topic`）→ server.py 建 `TASKS` 任务入全局 `_q` 并立即回 task JSON → 卡片轮询 `/downloads` 显示进度 → 完成后经 `_verify_media` 完验显示已下载标记。
 5. 频道头部右侧按钮 → 开合信息抽屉（频道信息）。
 6. 列表/消息流虚拟滚动（频道数百条、消息流长），一次只渲染可视区。
 
 ## 5. 数据源（host 桥接，决策点②）
 
-client.js 不能直接跑 MTProto，照 xexplorer 走 host 桥接。建议新建 `dsh_tgview_api`（python + telethon，复用 tg-download 的 session 与代理探测），暴露 JSON：
+client.js 不能直接跑 MTProto，走本地桥接服务（已落地为 `tgview_api/server.py`，Python + telethon，监听 `127.0.0.1:35999`；**复用 `tg-download` 技能的 `session.txt` 与代理探测，不调用 tg-download 脚本**）。暴露 JSON：
 
 - `GET /filters` → 分组列表（`messages.getDialogFilters`；**决策点③**：若 Telethon 不支持或分组不全，降级为本机文件夹映射表）
 - `GET /dialogs?folder=` → 会话列表（`messages.getDialogs`，含未读数、置顶）
 - `GET /channel?id=` → 频道信息（`channels.getFullChannel`：名称/成员数/简介）
 - `GET /messages?id=&offset=` → 消息流（`messages.getHistory`，含媒体元数据）
-- `POST /download` → 调 tg-download 脚本（chat_id + msg_id + out），回进度
+- `POST /download`（body：`chat` + `id` + `out`，可选 `topic`）→ **server.py 直接处理并入队缓存/下载体系**：Handler 用主 client 有界取消息（`_fetch_msg`，20s 封顶；取不到直接落 `error` 任务）建 `TASKS`（`queued`）写 `downloads.json` 并放入全局 `_q`，立即返回 task JSON；由 5×`_worker_main` worker（独立 loop + 独立 client）认领执行，前端轮询 `GET /downloads` 回进度。执行内核分工（REQ-1 后现状）：
+  - **用户下载（dl）**：保留 `_download_parallel` 并行分片内核（默认 16 路）保速度，统一套体量上限 `min(2400, max(600, size/300000))` 秒 + `_verify_media` 完验（失败删残件标 `error`；重启中断恢复 `TASKS` 状态机）；
+  - **`download_media_unified` 统一执行器**：直接覆盖**缓存队列排水 lane**（executor.py）与**预抓 pfimg/pfvid**（server.py worker 分支），标准为「存在即跳过 → 写 `.part` → 体量上限 600~2400s → 120s 字节级 idle 看门狗 → 嗅探补真扩展名 + 完整性校验 → `os.replace` 原子转正 → 失败清 `.part`」；
+  - 用户下载保留并行分片内核并统一上限与完验标准；`tg-download` 在本插件中**只剩 session 文件复用**这一关系。
 
 ## 6. 复刻 fidelity 清单
 
