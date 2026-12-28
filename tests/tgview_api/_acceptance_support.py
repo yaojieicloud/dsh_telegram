@@ -527,12 +527,12 @@ def patch_fake_telegram(monkeypatch: pytest.MonkeyPatch, scenario: TgScenario) -
 
 
 def load_server_safely(monkeypatch: pytest.MonkeyPatch, scenario: TgScenario) -> Any:
-    """安全加载 server 模块：先 patch 假 TG 与临时 CACHE，再 import，杜绝 5 旧 worker 连真 TG/真盘。"""
+    """安全加载业务模块 app（K7 后业务与端点全在 app.py，server.py 仅薄入口）：先 patch 假 TG 与临时 CACHE 再 import，杜绝 import 期连真 TG/真盘。函数名沿用历史（load_server_safely），实际返回 app 模块，供用例取业务符号（_DL_LOCKS/_FILLS/_dl_lock_for 等）。"""
     import importlib
     patch_fake_telegram(monkeypatch, scenario)
-    server_mod = importlib.import_module("server")
+    app_mod = importlib.import_module("app")
     patch_fake_telegram(monkeypatch, scenario)
-    return server_mod
+    return app_mod
 
 
 def get_fastapi_app(app_module: Any) -> FastAPI:
