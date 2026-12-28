@@ -43,7 +43,7 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 # 执行核心（REQ-1 重造）：同目录模块；脚本方式运行时 sys.path 含本目录
 from executor import QueueExecutor, download_media_unified
 # 常量单源（REQ-7-1-1）：端口 / 路径 / 冻结限额全部从 config 读取，本文件不再散落定义
-from config import PORT, SKILL_SESSION, CACHE, CACHE_REAL
+from config import PORT, SKILL_SESSION, CACHE, CACHE_REAL, VIDEO_PARTS
 
 AVATARS = os.path.join(CACHE, "avatars")
 STREAM_DIR = os.path.join(CACHE, "streams")
@@ -331,7 +331,7 @@ def _client_filters(client):
         # 先记时间：失败也不每请求重试一遍 RPC（单次往返约 5s，缩略图会全被拖慢）
         _SCOPE_MEM["t"] = now
         try:
-            _SCOPE_MEM["filters"] = call(client(GetDialogFiltersRequest()), 30)
+            _SCOPE_MEM["filters"] = _bridge_call(client(GetDialogFiltersRequest()), 30)
         except Exception:
             pass
     return _SCOPE_MEM["filters"]
@@ -366,7 +366,6 @@ import queue as _queue
 import time as _time
 
 TASKS = {}
-_q = _queue.Queue()
 # TASKS 跨 handler/worker 线程读写：dict 级操作与落盘快照一律持锁
 _TASKS_LOCK = threading.RLock()
 _TASKS_KEEP = 500
@@ -395,33 +394,18 @@ def _load_tasks():
                         t["message"] = "重启中断"
                     elif st == "queued":
                         t["status"] = "queued"
-                        _q.put(t["id"])
+                        _download_enqueue(t["id"])
                     TASKS[t["id"]] = t
         except Exception as exc:
             print(f"[tgview] _load_tasks failed: {type(exc).__name__}: {exc}", flush=True)
 
 
-WORKERS = 5
-_PREFETCH = {}
-_PQ_LOCK = threading.Lock()
-# 每频道在 worker 队列里的未完成任务数：分组串行推进等它清零
-_PF_PENDING = {}
+# ---------------- 三路连接框架（REQ-7-1-2）：全库唯一造连处在 roads.ConnectionFactory ----------------
+# 旧 5 worker 池 / get_client 断线重建 / _PREFETCH、_PF_PENDING 杂工管道已解散（D4）：
+# 预抓与手动下载任务直接进对应路的队列，HTTP 层按路派发。
+from roads import RoadManager, RoadProxy, detect_proxy, set_halt_hook  # noqa: E402
 
-
-def _pf_pending_add(cid, n=1):
-    with _PQ_LOCK:
-        _PF_PENDING[cid] = _PF_PENDING.get(cid, 0) + n
-
-
-def _pf_pending_dec(cid, n=1):
-    with _PQ_LOCK:
-        v = _PF_PENDING.get(cid, 0) - n
-        _PF_PENDING[cid] = v if v > 0 else 0
-
-
-def _pf_pending(cid):
-    with _PQ_LOCK:
-        return _PF_PENDING.get(cid, 0)
+ROADS = RoadManager()
 _MIRROR_LOCK = threading.Lock()
 _MSG_REFRESHING = set()
 _MSG_REFRESH_LOCK = threading.Lock()
@@ -439,7 +423,7 @@ def _topic_oldest_first(cid, tv, limit, after):
         if after:
             pool = [r for r in pool if r["id"] > after]
         return pool[:limit]
-    client = get_client()
+    client = _bridge_client()
     all_rows = []
     offset = 0
     for _ in range(100):
@@ -453,7 +437,7 @@ def _topic_oldest_first(cid, tv, limit, after):
             "limit": 100,
         }
         try:
-            res = call(
+            res = _bridge_call(
                 client(GetRepliesRequest(peer=PeerChannel(cid), msg_id=tv, **kw2)), 60
             )
         except Exception:
@@ -931,16 +915,13 @@ def _vip_prefetch_chain():
         try:
             for cid in VIP_CHAT_IDS:
                 try:
-                    _maybe_prefetch(get_client(), cid, force=True)
+                    _maybe_prefetch(_bridge_client(), cid, force=True)
                 except Exception:
                     pass
                 _maybe_pfvid(cid)
                 while True:
-                    with _PQ_LOCK:
-                        done = (
-                            (_PREFETCH.get(cid) or {}).get("state") != "running"
-                            and (_PFV.get(cid) or {}).get("state") != "running"
-                        )
+                    with _PF_LOCK:
+                        done = cid not in _PF_RUNNING and (_PFV.get(cid) or {}).get("state") != "running"
                     if done:
                         break
                     _time.sleep(5)
@@ -964,16 +945,16 @@ def _group_prefetch_driver(ordered_cids):
 
     def _run():
         try:
-            client = get_client()
+            client = None
             i = 0
             inflight = []
             while i < len(ordered_cids):
                 if _PF_STOP[0]:
                     break
                 while len(inflight) >= 2 and not _PF_STOP[0]:
-                    inflight = [c for c in inflight if _pf_pending(c) > 0 or
-                                (_PREFETCH.get(c) or {}).get("state") == "running" or
-                                (_PFV.get(c) or {}).get("state") == "running"]
+                    with _PF_LOCK:
+                        inflight = [c for c in inflight if c in _PF_RUNNING or
+                                    (_PFV.get(c) or {}).get("state") == "running"]
                     if len(inflight) < 2:
                         break
                     _time.sleep(5)
@@ -1002,8 +983,7 @@ def _start_group_prefetch(titles):
     """按分组优先级串行启动。titles 里出现几个分组就排几个，
     顺序固定 VIP → 乱乱 → 大大；去重靠 _media_existing 与 running 判断。"""
     _PF_STOP[0] = False
-    client = get_client()
-    filters = _client_filters(client) or []
+    filters = _client_filters(_bridge_client()) or []
     by_title = {}
     for f in (getattr(filters, "filters", None) or []):
         t = txt(getattr(f, "title", None))
@@ -1066,6 +1046,8 @@ PF_STATE_JSON = os.path.join(CACHE, "prefetch-state.json")
 _PF_STATE_LOCK = threading.Lock()
 _PF_STATE_MEM = {}
 _PF_STOP_CH = set()  # 按频道停：只停这个频道的 job，别家照跑
+_PF_LOCK = threading.RLock()      # 预抓运行态锁（原 _PQ_LOCK）
+_PF_RUNNING = set()               # 图片预抓运行中的频道（原 _PREFETCH 运行态；进度以持久化记录为准）
 
 
 def _pf_load_state():
@@ -1112,21 +1094,23 @@ def _pf_stop(cid):
     return bool(_PF_STOP[0]) or cid in _PF_STOP_CH
 
 
-def _pf_latest_id(cid, cl):
+def _pf_call(make_coro, timeout=120):
+    """预抓 RPC 经图片文本路队列执行（串行 / 受 stop 门控 / 计 429）；make_coro(client) → 协程。"""
+    fut = ROADS.submit("imgtxt", lambda c: make_coro(c), bg=True, timeout=timeout)
+    return fut.result(timeout + 5)
+
+
+def _pf_latest_id(cid):
     """频道当前最新消息 ID：1 次 RPC；拿不到返回 None。"""
     try:
-        ms = list(call(cl.get_messages(PeerChannel(cid), limit=1), 60) or [])
+        ms = list(_pf_call(lambda c: c.get_messages(PeerChannel(cid), limit=1), 60) or [])
         return max((int(m.id) for m in ms), default=None)
     except Exception:
         return None
 
 
 def _pf_state(cid):
-    """面板可见状态：running 给实时；否则回落持久化记录（重启后也看得见）。"""
-    with _PQ_LOCK:
-        st = _PREFETCH.get(cid)
-        if st:
-            return dict(st)
+    """面板可见状态：持久化记录为准（逐页落盘，重启后也看得见）；运行中给 running。"""
     rec = _pf_rec(cid)
     if rec:
         out = {"state": rec.get("state") or "none",
@@ -1135,42 +1119,41 @@ def _pf_state(cid):
                "head": rec.get("head"), "cursor": rec.get("cursor"), "persisted": True}
         if rec.get("doneTs"):
             out["doneTs"] = rec["doneTs"]
+        with _PF_LOCK:
+            if cid in _PF_RUNNING:
+                out["state"] = "running"
         return out
+    with _PF_LOCK:
+        if cid in _PF_RUNNING:
+            return {"state": "running", "msgs": 0, "imgs": 0, "imgsDone": 0}
     return None
 
 
 def _pf_update(cid, **kw):
-    with _PQ_LOCK:
-        st = _PREFETCH.setdefault(
-            cid,
-            {"state": "running", "msgs": 0, "imgs": 0, "imgsDone": 0, "started": _time.time()},
-        )
-        st.update(kw)
-        return dict(st)
+    """图片预抓进度：直接落持久化记录（逐页写盘 = 断点续跑依据）。"""
+    _pf_persist(cid, **kw)
+    return _pf_rec(cid)
 
 
 def _maybe_prefetch(client, cid, force=False):
-    """范围内频道打开后自动预抓（文字+图片），6 小时内不重复。"""
-    # 检查+登记原子做（持 _PQ_LOCK）：同 cid 并发触发只起一个 job
-    with _PQ_LOCK:
-        st = _PREFETCH.get(cid)
-        if st and st.get("state") == "running":
+    """范围内频道打开后自动预抓（文字+图片），6 小时内不重复。扫描线程不握连接：
+    每页 RPC 经图片文本路队列（_pf_call），媒体入对应路队列。"""
+    with _PF_LOCK:
+        if cid in _PF_RUNNING:
             return
         if not force:
             mir = _mirror_load(cid)
             last = float(mir.get("_pf_ts") or 0)
             if _time.time() - last < 6 * 3600:
                 return
-        _PREFETCH[cid] = {
-            "state": "running", "msgs": 0, "imgs": 0, "imgsDone": 0,
-            "started": _time.time(),
-        }
+        _PF_RUNNING.add(cid)
+        _pf_persist(cid, state="running", msgs=0, imgs=0, imgsDone=0)
     threading.Thread(target=_pf_job, args=(cid,), daemon=True).start()
 
 
 def _maybe_pfvid(cid):
     """视频预抓入口：running 中就不重复起 job（原子检查+登记）。"""
-    with _PQ_LOCK:
+    with _PF_LOCK:
         st = _PFV.get(cid)
         if st and st.get("state") == "running":
             return False
@@ -1193,6 +1176,7 @@ def _pf_walk(cid, cl, kind, before, floor, record_scan_at=False, acc=None, upd=_
     acc = acc if acc is not None else {"msgs": 0, "media": 0}
     total_msgs = 0
     max_id = None
+    del cl  # 参数保留兼容旧签名；RPC 一律经图片文本路队列
     before_out = before
     if before is not None:
         print("[pf] chat=%s kind=%s 续扫起点 #%s（往旧接着翻，不重头）" % (cid, kind, before), flush=True)
@@ -1205,7 +1189,7 @@ def _pf_walk(cid, cl, kind, before, floor, record_scan_at=False, acc=None, upd=_
         msgs = []
         for _try in range(2):
             try:
-                msgs = list(call(cl.get_messages(PeerChannel(cid), **kw), 120) or [])
+                msgs = list(_pf_call(lambda c: c.get_messages(PeerChannel(cid), **kw), 120) or [])
                 break
             except Exception:
                 if _try == 1:
@@ -1250,8 +1234,7 @@ def _pf_walk(cid, cl, kind, before, floor, record_scan_at=False, acc=None, upd=_
         acc["media"] += len(page)
         upd(cid, msgs=acc["msgs"], **{media_key: acc["media"]})
         for mid in page:
-            _q.put({"kind": "pfimg" if kind == "img" else "pfvid", "chat": cid, "mid": mid})
-            _pf_pending_add(cid)
+            _pf_enqueue_media(cid, mid, "pfimg" if kind == "img" else "pfvid")
         before_out = page_min
         if floor is None:
             _pf_persist(cid, **{pfx + "cursor": before_out, pfx + "msgs": acc["msgs"],
@@ -1268,7 +1251,6 @@ def _pf_walk(cid, cl, kind, before, floor, record_scan_at=False, acc=None, upd=_
 
 def _pf_run(cid, kind, upd, pfx, media_key, sem_release=True):
     """图片/视频预抓的统一编排：增量 / 续扫（补新增+接着翻）/ 全量。"""
-    cl = get_client()
     rec = _pf_rec(cid)
     cursor = rec.get(pfx + "cursor")
     head = rec.get(pfx + "head")
@@ -1278,22 +1260,22 @@ def _pf_run(cid, kind, upd, pfx, media_key, sem_release=True):
     new_head = head
     if head is not None:
         # 增量：1 次 RPC 看有没有新消息，没有就直接完事
-        latest = _pf_latest_id(cid, cl)
+        latest = _pf_latest_id(cid)
         if latest is not None and latest <= head:
             upd(cid, state="done", doneTs=_time.time())
             _pf_persist(cid, **{(pfx + "state") if pfx else "state": "done",
                                 (pfx + "doneTs") if pfx else "doneTs": _time.time()})
             return
-        max_id, stopped = _pf_walk(cid, cl, kind, None, head - _Q_OVERLAP + 1, acc=acc, upd=upd, pfx=pfx)
+        max_id, stopped = _pf_walk(cid, None, kind, None, head - _Q_OVERLAP + 1, acc=acc, upd=upd, pfx=pfx)
         if max_id:
             new_head = max(max_id, head)
     elif cursor is not None:
         # 续扫：先补 scan_at 之后的新增（如果记过），再从游标往旧接着翻
         max_id = None
         if scan_at is not None:
-            latest = _pf_latest_id(cid, cl)
+            latest = _pf_latest_id(cid)
             if latest is not None and latest > scan_at:
-                max_id, stopped = _pf_walk(cid, cl, kind, None, scan_at - _Q_OVERLAP + 1, acc=acc, upd=upd, pfx=pfx)
+                max_id, stopped = _pf_walk(cid, None, kind, None, scan_at - _Q_OVERLAP + 1, acc=acc, upd=upd, pfx=pfx)
                 if stopped:
                     upd(cid, state="stopped")
                     _pf_persist(cid, **{(pfx + "state") if pfx else "state": "stopped"})
@@ -1301,13 +1283,13 @@ def _pf_run(cid, kind, upd, pfx, media_key, sem_release=True):
                 if max_id:
                     # 补完这段新增：scan_at 推到这，下次续扫不用再重补
                     _pf_persist(cid, **{pfx + "scan_at": max_id})
-        m2, stopped = _pf_walk(cid, cl, kind, cursor, None, acc=acc, upd=upd, pfx=pfx)
+        m2, stopped = _pf_walk(cid, None, kind, cursor, None, acc=acc, upd=upd, pfx=pfx)
         best = max(x for x in (max_id, m2) if x) if (max_id or m2) else None
         if best:
             new_head = best
     else:
         # 全量（首次）
-        max_id, stopped = _pf_walk(cid, cl, kind, None, None, record_scan_at=True, acc=acc, upd=upd, pfx=pfx)
+        max_id, stopped = _pf_walk(cid, None, kind, None, None, record_scan_at=True, acc=acc, upd=upd, pfx=pfx)
         if max_id:
             new_head = max_id
     if stopped:
@@ -1340,6 +1322,8 @@ def _pf_job(cid):
         _pf_persist(cid, state="error", message=("%s: %s" % (type(exc).__name__, exc))[:200])
     finally:
         _PF_STOP_CH.discard(cid)
+        with _PF_LOCK:
+            _PF_RUNNING.discard(cid)
         _PF_SEM.release()
 
 
@@ -1348,7 +1332,7 @@ _PFV = {}
 
 def _pfv_state(cid):
     """面板可见状态：running 给实时；否则回落持久化记录（vid_ 前缀字段）。"""
-    with _PQ_LOCK:
+    with _PF_LOCK:
         st = _PFV.get(cid)
         if st:
             return dict(st)
@@ -1361,7 +1345,7 @@ def _pfv_state(cid):
 
 
 def _pfv_update(cid, **kw):
-    with _PQ_LOCK:
+    with _PF_LOCK:
         st = _PFV.setdefault(
             cid, {"state": "running", "msgs": 0, "vids": 0, "vidsDone": 0, "started": _time.time()}
         )
@@ -1613,216 +1597,124 @@ async def _fetch_msg(client, cid, mid, topic=None):
     return None
 
 
-async def _worker_main():
-    """独立连接 worker：自有 loop + 自有 telethon client，5 路真并行。"""
-    from opentele2.tl import TelegramClient as OpenteleClient
-    from opentele2.api import API
+# ---- 路队列 job（原 _worker_main 的两个分支，改为跑在各自路的 loop 上） ----
+async def _job_pf_media(cl, cid, mid, kind):
+    """预抓单媒体（pfimg=图片文本路 / pfvid=视频路）：统一执行器 .part→校验→原子转正。"""
+    p = os.path.join(CACHE, f"{cid}_{mid}")
+    sk = (cid, mid)
+    if _SKIP.get(sk, {}).get("tries", 0) >= 3:
+        return
+    if kind == "pfvid" and _time.time() < _VPAUSE["until"]:
+        return
+    _wlog(f"start {kind} {cid}_{mid}")
+    ok = True
+    try:
+        if not _media_existing(cid, mid):
+            _wlog(f"  getmsg {cid}_{mid}")
+            msg = await asyncio.wait_for(cl.get_messages(PeerChannel(cid), ids=mid), 90)
+            if msg is None:
+                raise IOError("消息取不到")
+            await download_media_unified(
+                cl, msg, p, verify=_verify_media, idle_timeout=120.0, poll=2.0)
+    except TimeoutError as exc:
+        _wlog(f"  idle-skip {kind} {cid}_{mid}: {exc}"[:120])
+        _e = _SKIP.get(sk) or {}
+        _SKIP[sk] = {"kind": kind, "tries": _e.get("tries", 0) + 1}
+        if kind == "pfvid":
+            _VPAUSE["fails"] += 1
+            if _VPAUSE["fails"] >= 3:
+                _VPAUSE["until"] = _time.time() + 600
+                _VPAUSE["fails"] = 0
+                _wlog("  video queue paused 600s (node throttling big transfers)")
+        ok = False
+    except Exception as exc:
+        ok = False
+        _wlog(f"  pf exc {cid}_{mid} {type(exc).__name__}: {exc}"[:120])
+    if ok:
+        _SKIP.pop(sk, None)
+        _wlog(f"  done {kind} {cid}_{mid}")
+        if kind == "pfvid":
+            _VPAUSE["fails"] = 0
+            st = _pfv_state(cid) or {}
+            _pfv_update(cid, vidsDone=(st.get("vidsDone") or 0) + 1)
+        else:
+            st = _pf_state(cid) or {}
+            _pf_update(cid, imgsDone=(st.get("imgsDone") or 0) + 1)
+    else:
+        _wlog(f"  fail {kind} {cid}_{mid}")
 
-    async def _connect():
-        with open(SKILL_SESSION, "r", encoding="utf-8") as f:
-            s = f.read().strip()
-        c = OpenteleClient(StringSession(s), api=API.TelegramDesktop, proxy=detect_proxy())
-        await c.connect()
-        return c
 
-    cl = None
-    while True:
-        # 监督：session 读取/connect 失败、运行中断线 → 重建自己的 client；
-        # 重建失败睡 5s 重来，worker 不再静默死掉
-        try:
-            if cl is None:
-                cl = await _connect()
-            elif not cl.is_connected():
-                _wlog("worker client disconnected, rebuilding...")
-                try:
-                    await cl.disconnect()
-                except Exception:
-                    pass
-                cl = await _connect()
-            t = await asyncio.to_thread(_q.get)
-        except Exception as exc:
-            _wlog(f"worker supervise: {type(exc).__name__}: {exc}")
+def _pf_enqueue_media(cid, mid, kind):
+    """预抓媒体入对应路队列（bg=True：受 /queue stop 门控）。"""
+    road = "imgtxt" if kind == "pfimg" else "video"
+
+    async def job(cl):
+        await _job_pf_media(cl, cid, mid, kind)
+    ROADS.submit(road, job, bg=True, label="%s-%s-%s" % (kind, cid, mid))
+
+
+async def _job_download(cl, key):
+    """手动下载任务（视频路，队首插队，bg=False 不受 /queue stop 影响）。"""
+    with _TASKS_LOCK:
+        task = dict(TASKS.get(key) or {})
+    if not task:
+        return
+    with _TASKS_LOCK:
+        task["status"] = "downloading"
+        task["progress"] = 0
+        TASKS[key].update(task)
+    _save_tasks()
+    try:
+        msg = await asyncio.wait_for(
+            _fetch_msg(cl, task["chat"], task["mid"], task.get("topic")), 90)
+        if msg is None:
+            raise IOError("消息取不到（mid=%s 不存在、无媒体或无权限）" % task["mid"])
+        out = task.get("out") or CACHE
+        os.makedirs(out, exist_ok=True)
+        target = _safe_target(out, task["name"], f"{task['chat']}_{task['mid']}")
+
+        def cb(cur, total, _k=key):
+            with _TASKS_LOCK:
+                _t = TASKS.get(_k)
+                if _t is None:
+                    return
+                _t["done"] = cur
+                _t["total"] = total
+                _t["progress"] = (cur / total) if total else 0
+
+        _size = _msg_size(msg) or 0
+        _cap = min(2400, max(600, _size / 300000)) if _size else 600
+        path = await asyncio.wait_for(
+            _download_parallel(cl, msg, target, progress_callback=cb, parts=VIDEO_PARTS), _cap)
+        _ok, _reason = _verify_media(path)
+        if not _ok:
+            _wlog(f"  verify-fail {key}: {_reason}")
             try:
-                if cl is not None:
-                    await asyncio.wait_for(cl.disconnect(), 10)
-            except Exception:
+                os.remove(path)
+            except OSError:
                 pass
-            cl = None
-            await asyncio.sleep(5)
-            continue
-        task = None
-        try:
-            # 队列里混着两种形态：下载任务入队的是任务 id 字符串（/download 与
-            # _load_tasks 推的），预取任务才是带 kind 的 dict——这里统一归一成
-            # dict，否则字符串在 t.get 上炸掉整个 worker 线程，队列无人消费
-            if isinstance(t, str):
-                t0 = TASKS.get(t)
-                if t0 is None:
-                    _q.task_done()
-                    continue
-                t = {"kind": "dl", "chat": t0.get("chat"), "mid": t0.get("mid"), "id": t}
-            kind = t.get("kind")
-            _sk = _SKIP.get((t.get("chat"), t.get("mid")))
-            if kind in ("pfimg", "pfvid") and _sk and _sk.get("tries", 0) >= 3:
-                _pf_pending_dec(t.get("chat"))
-                _q.task_done()
-                continue
-            if kind == "pfvid" and _time.time() < _VPAUSE["until"]:
-                _pf_pending_dec(t.get("chat"))
-                _q.task_done()
-                continue
-            _wlog(f"start {kind} {t.get('chat')}_{t.get('mid')}")
-        except Exception:
-            _q.task_done()
-            continue
-        try:
-            if kind in ("pfimg", "pfvid"):
-                cid, mid = t.get("chat"), t.get("mid")
-                p = os.path.join(CACHE, f"{cid}_{mid}")
-                ok = True
-                try:
-                    if not _media_existing(cid, mid):
-                        _wlog(f"  getmsg {cid}_{mid}")
-                        # 取消息有界（REQ-1-1-6）：无超时的 get_messages 是 worker 卡死源
-                        msg = await asyncio.wait_for(
-                            cl.get_messages(PeerChannel(cid), ids=mid), 90)
-                        _wlog(f"  msg ok {cid}_{mid}")
-                        # 统一执行器（REQ-1-1-6）：存在即跳过 → .part → 体量上限 →
-                        # 字节级 idle 看门狗 → 校验 → 原子转正；idle/超限抛 TimeoutError，
-                        # 残件由执行器自清（坏文件不转正为"已缓存"）
-                        await download_media_unified(
-                            cl, msg, p, verify=_verify_media,
-                            idle_timeout=120.0, poll=2.0)
-                except TimeoutError as exc:
-                    # idle/体量超时 → 跳过计数 + 视频熔断（策略不变，执行体换统一执行器）
-                    _wlog(f"  idle-skip {kind} {cid}_{mid}: {exc}"[:120])
-                    _e = _SKIP.get((cid, mid)) or {}
-                    _SKIP[(cid, mid)] = {"kind": kind, "tries": _e.get("tries", 0) + 1}
-                    if kind == "pfvid":
-                        _VPAUSE["fails"] += 1
-                        if _VPAUSE["fails"] >= 3:
-                            _VPAUSE["until"] = _time.time() + 600
-                            _VPAUSE["fails"] = 0
-                            _wlog("  video queue paused 600s (node throttling big transfers)")
-                    ok = False
-                except Exception as exc:
-                    ok = False
-                    _wlog(f"  pf exc {cid}_{mid} {type(exc).__name__}: {exc}"[:120])
-                if ok:
-                    _SKIP.pop((cid, mid), None)
-                    _wlog(f"  done {kind} {cid}_{mid}")
-                    if kind == "pfvid":
-                        _VPAUSE["fails"] = 0
-                        st = _pfv_state(cid) or {}
-                        _pfv_update(cid, vidsDone=(st.get("vidsDone") or 0) + 1)
-                    else:
-                        st = _pf_state(cid) or {}
-                        _pf_update(cid, imgsDone=(st.get("imgsDone") or 0) + 1)
-                else:
-                    _wlog(f"  fail {cid}_{mid}")
-                _pf_pending_dec(cid)
-            else:
-                with _TASKS_LOCK:
-                    task = TASKS.get(t["id"])
-                if not task:
-                    continue
-                with _TASKS_LOCK:
-                    task["status"] = "downloading"
-                    task["progress"] = 0
-                _save_tasks()
-                # 取消息有界（REQ-1-1-6）：_fetch_msg 内部多路 RPC，整体封顶 90s
-                msg = await asyncio.wait_for(
-                    _fetch_msg(cl, task["chat"], task["mid"], task.get("topic")), 90)
-                # 取不到就明说：以前 None 一路漏到 _verify_media 的 getsize 才炸 TypeError
-                if msg is None:
-                    raise IOError("消息取不到（mid=%s 不存在、无媒体或无权限）" % task["mid"])
-                out = task.get("out") or CACHE
-                os.makedirs(out, exist_ok=True)
-                # 任务名可能来自 document 属性（历史任务未消毒）：兜底 containment 校验
-                target = _safe_target(out, task["name"], f"{task['chat']}_{task['mid']}")
-
-                def cb(cur, total, _t=task):
-                    with _TASKS_LOCK:
-                        _t["done"] = cur
-                        _t["total"] = total
-                        _t["progress"] = (cur / total) if total else 0
-
-                # 体量上限（REQ-1-1-6）：300KB/s 假设，地板 10 分钟天花板 40 分钟——
-                # 并行分片引擎保留（用户下载要速度），上限兜住慢链挂死；
-                # 直写 target 不变：dl 的完整性由任务状态机把关（重启中断→error，
-                # 重试覆盖），完验照旧
-                _size = _msg_size(msg) or 0
-                _cap = min(2400, max(600, _size / 300000)) if _size else 600
-                path = await asyncio.wait_for(
-                    _download_parallel(cl, msg, target, progress_callback=cb,
-                                       parts=int(os.environ.get("TGVIEW_DL_PARTS", "16"))),
-                    _cap)
-                # 完验：残件不再假 done（重试短路/浪费流量的根因）
-                _ok, _reason = _verify_media(path)
-                if not _ok:
-                    _wlog(f"  verify-fail {t.get('chat')}_{t.get('mid')}: {_reason}")
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-                    with _TASKS_LOCK:
-                        task["status"] = "error"
-                        task["message"] = "完整性校验失败: %s" % _reason
-                    continue
-                with _TASKS_LOCK:
-                    task["status"] = "done"
-                    task["path"] = path
-                    task["size"] = os.path.getsize(path)
-                    task["progress"] = 1
-                    task["message"] = ""
-        except Exception as exc:
-            _wlog(f"  exc {t.get('chat')}_{t.get('mid')} {type(exc).__name__}: {exc}"[:160])
-            if task is not None:
-                with _TASKS_LOCK:
-                    task["status"] = "error"
-                    task["message"] = f"{type(exc).__name__}: {exc}"[:200]
-        finally:
-            if task is not None:
-                _save_tasks()
-            _q.task_done()
+            with _TASKS_LOCK:
+                TASKS[key].update(status="error", message="完整性校验失败: %s" % _reason)
+            return
+        with _TASKS_LOCK:
+            TASKS[key].update(status="done", path=path, size=os.path.getsize(path),
+                              progress=1, message="")
+    except Exception as exc:
+        _wlog(f"  exc {key} {type(exc).__name__}: {exc}"[:160])
+        with _TASKS_LOCK:
+            if key in TASKS:
+                TASKS[key].update(status="error", message=f"{type(exc).__name__}: {exc}"[:200])
+    finally:
+        _save_tasks()
 
 
-def _self_heal():
-    """熔断窗口过且队列空时，把 tries<3 的被跳过任务重新排队（省手动重 kick）。"""
-    while True:
-        _time.sleep(600)
-        try:
-            if _time.time() < _VPAUSE["until"]:
-                continue
-            if _q.qsize() > 0:
-                continue
-            for (cid, mid), v in list(_SKIP.items()):
-                if v.get("tries", 0) >= 3:
-                    continue
-                _q.put({"kind": v.get("kind", "pfvid"), "chat": cid, "mid": mid})
-                _pf_pending_add(cid)
-                _wlog(f"  heal requeue {cid}_{mid} try={v.get('tries', 0) + 1}")
-        except Exception:
-            pass
+def _download_enqueue(key):
+    """手动下载入视频路队首（插队=硬砍在跑后台缓存任务）。"""
+    async def job(cl):
+        await _job_download(cl, key)
+    ROADS.submit("video", job, bg=False, front=True, label="dl-" + key)
 
 
-# 自愈重排已停用：预抓手动化后不再后台重排旧跳过任务（2026-12-26）
-# threading.Thread(target=_self_heal, daemon=True).start()
-
-
-def _worker():
-    # 线程级兜底：_worker_main 整体崩掉（如 finally 里落盘炸）也睡 5s 重来，
-    # 不让 5 个 worker 静默死光后 _q 永无人消费
-    while True:
-        try:
-            asyncio.run(_worker_main())
-        except Exception as exc:
-            _wlog(f"worker thread died: {type(exc).__name__}: {exc}")
-            _time.sleep(5)
-
-
-for _i in range(WORKERS):
-    threading.Thread(target=_worker, daemon=True).start()
 _load_tasks()
 try:
     _evict_streams_to_cap()
@@ -1919,88 +1811,44 @@ def _raise_window_for_pid(pid, timeout=3.0):
         pass
 
 
-_loop = asyncio.new_event_loop()
+# ---------------- 三路挂接（REQ-7-1-2） ----------------
+# 旧 get_client 断线重建 / 共享 _loop 已删；连接由 roads.ConnectionFactory 唯一提供。
+# K2→K7 过渡桥：stdlib HTTP 层仍按旧写法拿"浏览路单例 + 在其 loop 上跑协程"，K7 整体迁
+# FastAPI 时端点改为 ROADS.submit 派发并删除本桥。
 
 
-def _run_loop():
-    asyncio.set_event_loop(_loop)
-    _loop.run_forever()
+def _bridge_client():
+    """过渡桥：取浏览路槽内单例（不新建、不重建；断线由浏览路自愈）。"""
+    return ROADS.factory.get_client("browse")
 
 
-threading.Thread(target=_run_loop, daemon=True).start()
-
-_client = None
-_client_lock = threading.Lock()
-
-
-def detect_proxy():
-    try:
-        import winreg
-
-        key = winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-        )
-        enable, _ = winreg.QueryValueEx(key, "ProxyEnable")
-        server, _ = winreg.QueryValueEx(key, "ProxyServer")
-        if enable and server:
-            part = str(server).split(";")[0]
-            if "=" in part:
-                part = part.split("=")[-1]
-            host, _, port = part.rpartition(":")
-            if host and port.isdigit():
-                return ("socks5", host, int(port), True)
-    except Exception:
-        pass
-    return None
+def _bridge_call(coro, timeout=90):
+    """过渡桥：把用浏览路 client 构造的协程投到浏览路 loop 上同步等结果。"""
+    return asyncio.run_coroutine_threadsafe(coro, ROADS.loop("browse")).result(timeout)
 
 
-def get_client():
-    global _client
-    with _client_lock:
-        if _client is not None:
-            if _client.is_connected():
-                return _client
-            # 长连接已断（telethon sender._user_connected=False）：
-            # 旧客户端作废，从会话串重建，避免"死客户端一直复用"
-            print("[tgview] telegram client disconnected, rebuilding...", flush=True)
-            try:
-                asyncio.run_coroutine_threadsafe(_client.disconnect(), _loop).result(15)
-            except Exception as exc:
-                print(f"[tgview] disconnect old client failed: {exc}", flush=True)
-            _client = None
-        with open(SKILL_SESSION, "r", encoding="utf-8") as f:
-            s = f.read().strip()
-        from opentele2.tl import TelegramClient as OpenteleClient
-        from opentele2.api import API
-
-        _client = OpenteleClient(
-            StringSession(s), api=API.TelegramDesktop, proxy=detect_proxy()
-        )
-        asyncio.run_coroutine_threadsafe(_client.connect(), _loop).result(60)
-        print("[tgview] telegram client connected", flush=True)
-        return _client
+def _halt_hook(reason, wait_seconds):
+    """整服务标记停（K8 接 halt_reason.json + exit 86/87；此处先落日志）。"""
+    print("[tgview] HALT reason=%s wait=%s" % (reason, wait_seconds), flush=True)
 
 
-def call(coro, timeout=90):
-    return asyncio.run_coroutine_threadsafe(coro, _loop).result(timeout)
-
+set_halt_hook(_halt_hook)
 # ---------------- 缓存队列执行核心接线（REQ-1-1-4 切换，2026-12-27） ----------------
 # 旧调度族（_queue_*/_q_* 的 walk/lane/调度线程）已删；状态机/监督者/统一执行器
 # 见 executor.py。HTTP 契约由 _queue_snapshot_v2 兼容层维持（client.js 零改动）。
 
 
-async def _queue_client_factory():
-    """条目协程用的主客户端（断线自动重建，跑在共享 _loop 上）。"""
-    return get_client()
+def _queue_client_factory():
+    """条目协程用的"客户端"= 图片文本路代理：调用 marshal 到该路 loop（K6 改为按路取）。"""
+    return ROADS.proxy("imgtxt")
 
 
 async def _queue_pager(cid, scope, cursor):
     """真 telethon 翻页器：返回 (msgs 旧→新, next_cursor)；next_cursor=None 翻完。
     main：get_messages 新→旧翻页，reverse 成旧→新，下一页 offset=本页最旧
     （2026-12-27 修复语义：旧取 msgs[0] 降序位会每页 99 条重复）；
-    topic{id}：GetReplies 话题翻页。"""
-    client = get_client()
+    topic{id}：GetReplies 话题翻页。跑在 executor 的 aux loop 上：经图片文本路代理取数。"""
+    client = ROADS.proxy("imgtxt")
     peer = PeerChannel(cid)
     if scope == "main":
         kw = {"limit": 100}
@@ -2028,11 +1876,11 @@ async def _queue_list_topics(client, peer):
 
 
 EXECUTOR = QueueExecutor(
-    loop=_loop,
+    loop=ROADS.aux_loop,
     journal_path=QUEUE_JSON,
     mirror_dir=MIRROR_DIR,
     bulk_root=BULK_ROOT,
-    client_factory=_queue_client_factory,
+    client_factory=lambda: _queue_client_factory(),
     peer_factory=lambda cid: PeerChannel(cid),
     pager=_queue_pager,
     list_topics=_queue_list_topics,
@@ -2084,7 +1932,7 @@ def thumb_path(client, cid, mid, persist=True):
     with _dl_lock_for(target):
         if persist and os.path.exists(target) and os.path.getsize(target) > 0:
             return target
-        msg = call(client.get_messages(PeerChannel(cid), ids=mid))
+        msg = _bridge_call(client.get_messages(PeerChannel(cid), ids=mid))
         media = getattr(msg, "media", None)
         if media is None:
             return None
@@ -2097,7 +1945,7 @@ def thumb_path(client, cid, mid, persist=True):
         if idx is None or idx < 0:
             return None
         try:
-            return call(client.download_media(msg, file=target, thumb=idx))
+            return _bridge_call(client.download_media(msg, file=target, thumb=idx))
         except Exception:
             return None
 
@@ -2317,8 +2165,8 @@ def _fill_stream_cache(cid, mid, key):
             except Exception:
                 ok = False
         if not ok:
-            client = get_client()
-            msg = call(_fetch_msg(client, cid, mid), 120)
+            client = _bridge_client()
+            msg = _bridge_call(_fetch_msg(client, cid, mid), 120)
             mime = "video/mp4"
             size = None
             media = getattr(msg, "media", None)
@@ -2330,7 +2178,7 @@ def _fill_stream_cache(cid, mid, key):
             os.makedirs(STREAM_DIR, exist_ok=True)
             # 并行分片下载（与渐进式播放同款 16 路），不再单路 download_media：
             # 单路实测 111MB 约 97s，并行约 7s。_download_parallel 失败会删残件并抛错。
-            call(_download_parallel(client, msg, part_path, parts=16), 900)
+            _bridge_call(_download_parallel(client, msg, part_path, parts=16), 900)
             if size and os.path.getsize(part_path) != int(size):
                 raise IOError(f"stream fill size mismatch: {os.path.getsize(part_path)} != {size}")
             os.replace(part_path, cache_path)
@@ -2468,8 +2316,8 @@ class Handler(BaseHTTPRequestHandler):
         client = None
         try:
             if u.path == "/filters":
-                client = get_client()
-                f = call(client(GetDialogFiltersRequest()))
+                client = _bridge_client()
+                f = _bridge_call(client(GetDialogFiltersRequest()))
                 rows = []
                 for x in (f.filters or []):
                     # 内置项（DialogFilterDefault/SavedMessages）没有 id，跳过
@@ -2498,8 +2346,8 @@ class Handler(BaseHTTPRequestHandler):
 
                     def _bg_dialogs():
                         try:
-                            client = get_client()
-                            full = [dialog_row(d) for d in call(client.get_dialogs(limit=limit), 8)]
+                            client = _bridge_client()
+                            full = [dialog_row(d) for d in _bridge_call(client.get_dialogs(limit=limit), 8)]
                             if full:
                                 with _MIRROR_LOCK:
                                     mir2 = _mirror_load(0)
@@ -2511,9 +2359,9 @@ class Handler(BaseHTTPRequestHandler):
                     threading.Thread(target=_bg_dialogs, daemon=True).start()
                     return
                 # 镜像空才走实时；folder 过滤只在响应前做，不回写污染镜像
-                client = get_client()
+                client = _bridge_client()
                 try:
-                    full = [dialog_row(d) for d in call(client.get_dialogs(limit=limit), 4)]
+                    full = [dialog_row(d) for d in _bridge_call(client.get_dialogs(limit=limit), 4)]
                     with _MIRROR_LOCK:
                         mir2 = _mirror_load(0)
                         mir2["dialogs"] = full
@@ -2523,7 +2371,7 @@ class Handler(BaseHTTPRequestHandler):
                         for r in out_rows:
                             r["banned"] = r["id"] in ban
                     if folder:
-                        f = call(client(GetDialogFiltersRequest()), 5)
+                        f = _bridge_call(client(GetDialogFiltersRequest()), 5)
                         flt = next((x for x in (f.filters or [])
                                     if getattr(x, "id", None) is not None and str(x.id) == folder), None)
                         if flt is not None:
@@ -2546,9 +2394,9 @@ class Handler(BaseHTTPRequestHandler):
                                 "participants": None,
                                 "about": "频道被封，仅本地缓存"})
                     return
-                client = get_client()
-                ent = call(client.get_entity(PeerChannel(cid)))
-                full = call(client(GetFullChannelRequest(ent)))
+                client = _bridge_client()
+                ent = _bridge_call(client.get_entity(PeerChannel(cid)))
+                full = _bridge_call(client(GetFullChannelRequest(ent)))
                 fc = full.full_chat
                 self._send({"id": cid, "title": txt(ent.title),
                             "participants": getattr(fc, "participants_count", None),
@@ -2566,7 +2414,7 @@ class Handler(BaseHTTPRequestHandler):
                         rows = [r for r in rows if r["id"] < int(before)]
                     self._send(rows[-limit:])
                     return
-                client = get_client()
+                client = _bridge_client()
                 limit = int(q.get("limit", ["30"])[0])
                 # 翻页取更早：telethon 的 _init 里 offset_id = max(offset_id, max_id)
                 # 要求两者同为 int 或同为 None，故两个都传同一个值
@@ -2707,7 +2555,7 @@ class Handler(BaseHTTPRequestHandler):
 
                     def _run():
                         try:
-                            msgs, quotes = call(_fetch(), 25)
+                            msgs, quotes = _bridge_call(_fetch(), 25)
                             if msgs and msgs is not False:
                                 _merge_rows(_build_rows(msgs, quotes))
                         except Exception:
@@ -2743,7 +2591,7 @@ class Handler(BaseHTTPRequestHandler):
 
                 try:
                     # 25s 封顶:Telegram 风暴期挂住的请求别拖着面板,超时走镜像兜底
-                    msgs, quotes = call(_fetch(), 25)
+                    msgs, quotes = _bridge_call(_fetch(), 25)
                 except Exception:
                     if _send_cached():
                         return
@@ -2776,11 +2624,11 @@ class Handler(BaseHTTPRequestHandler):
                     if cid in _banned():
                         self._send({"error": "not cached (banned channel, cache-only)"}, 404)
                         return
-                    client = get_client()
-                    msg = call(_fetch_msg(client, cid, mid, q.get("topic", [None])[0]))
+                    client = _bridge_client()
+                    msg = _bridge_call(_fetch_msg(client, cid, mid, q.get("topic", [None])[0]))
                     # 落 CACHE 规范名（telethon 会补扩展名，_media_existing 兼容）；
                     # 原来 file=None 落到 CWD：不匹配 {cid}_{mid} 命名，下次仍 miss
-                    path = call(client.download_media(
+                    path = _bridge_call(client.download_media(
                         msg, file=os.path.join(CACHE, f"{cid}_{mid}")
                     ))
                 size = os.path.getsize(path)
@@ -2831,8 +2679,8 @@ class Handler(BaseHTTPRequestHandler):
 
                     def _bg_refresh():
                         try:
-                            client = get_client()
-                            ft = call(
+                            client = _bridge_client()
+                            ft = _bridge_call(
                                 client(GetForumTopicsRequest(
                                     peer=PeerChannel(cid), offset_date=None,
                                     offset_id=0, offset_topic=0, limit=100)), 12)
@@ -2850,8 +2698,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 # 镜像没存过：实时短超时取一次；失败回空列表别 500
                 try:
-                    client = get_client()
-                    ft = call(
+                    client = _bridge_client()
+                    ft = _bridge_call(
                         client(GetForumTopicsRequest(
                             peer=PeerChannel(cid), offset_date=None,
                             offset_id=0, offset_topic=0, limit=100)), 12)
@@ -2918,13 +2766,12 @@ class Handler(BaseHTTPRequestHandler):
                 cid = int(q["chat"][0])
                 self._send(_pf_state(cid) or {"state": "none"})
             elif u.path == "/prefetch/summary":
-                with _PQ_LOCK:
+                with _PF_LOCK:
                     vstates = [dict(v) for v in _PFV.values()]
                 vtd = sum(v.get("vidsDone", 0) for v in vstates)
                 vt = sum(v.get("vids", 0) for v in vstates)
                 run = done = tm = ti = td = 0
-                with _PQ_LOCK:
-                    states = [dict(v) for v in _PREFETCH.values()]
+                states = [s for s in (_pf_state(c) for c in list(_PF_STATE_MEM.keys())) if s]
                 for st in states:
                     if st.get("state") == "running":
                         run += 1
@@ -2944,7 +2791,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"ids": doc["ids"], "defaultTitles": DEFAULT_SCOPE_TITLES,
                             "titles": doc.get("titles") or {}, "ts": doc.get("ts") or 0})
             elif u.path == "/avatar":
-                client = get_client()
+                client = _bridge_client()
                 pid = int(q["id"][0])
                 os.makedirs(AVATARS, exist_ok=True)
                 target = os.path.join(AVATARS, f"{pid}.jpg")
@@ -2953,10 +2800,10 @@ class Handler(BaseHTTPRequestHandler):
                     with _dl_lock_for(target):
                         if not (os.path.exists(target) and os.path.getsize(target) > 0):
                             try:
-                                ent = call(client.get_entity(PeerChannel(pid)), 30)
-                                photos = call(client.get_profile_photos(ent, limit=1), 30)
+                                ent = _bridge_call(client.get_entity(PeerChannel(pid)), 30)
+                                photos = _bridge_call(client.get_profile_photos(ent, limit=1), 30)
                                 if photos:
-                                    call(client.download_media(photos[0], file=target), 60)
+                                    _bridge_call(client.download_media(photos[0], file=target), 60)
                             except Exception:
                                 pass
                 if os.path.exists(target) and os.path.getsize(target) > 0:
@@ -2972,7 +2819,7 @@ class Handler(BaseHTTPRequestHandler):
                     rows = (_mirror_load(cid).get("msgs") or {}).get(str(mid)) or []
                     self._send(rows)
                     return
-                client = get_client()
+                client = _bridge_client()
 
                 async def _t():
                     ent = await client.get_entity(PeerChannel(cid))
@@ -3051,7 +2898,7 @@ class Handler(BaseHTTPRequestHandler):
                 mir = _mirror_load(cid)
                 rows_out = None
                 try:
-                    got = call(_t(), 120)
+                    got = _bridge_call(_t(), 120)
                 except Exception:
                     got = None
                 if got:
@@ -3076,7 +2923,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._send(rows_out)
             elif u.path == "/linkpost":
-                client = get_client()
+                client = _bridge_client()
                 # 评论里的 t.me 帖子链接 → 拉目标帖子（网页版 INSTANT VIEW 的对应物）
                 url = q.get("url", [None])[0] or ""
                 # 两路：t.me/c/<数字id>/<mid>（私有频道/群）与 t.me/<username>/<mid>
@@ -3127,7 +2974,7 @@ class Handler(BaseHTTPRequestHandler):
                     }
 
                 try:
-                    lp_data = call(_lp(), 120)
+                    lp_data = _bridge_call(_lp(), 120)
                 except Exception as exc:
                     self._send({"error": f"{type(exc).__name__}: {exc}"[:200]}, 500)
                     return
@@ -3168,7 +3015,7 @@ class Handler(BaseHTTPRequestHandler):
                 if cid in _banned():
                     self._send({"error": "no thumbnail (banned channel, cache-only)"}, 404)
                     return
-                client = get_client()
+                client = _bridge_client()
                 persist = _chat_in_scope(client, cid)
                 path = thumb_path(client, cid, mid, persist)
                 if not path:
@@ -3232,8 +3079,8 @@ class Handler(BaseHTTPRequestHandler):
                         return
                 # 本地三处都 miss 才碰 Telegram：get_client 重建时最多等 60s，
                 # 别让本地播放陪等连接
-                client = get_client()
-                msg = call(_fetch_msg(client, cid, mid, q.get("topic", [None])[0]))
+                client = _bridge_client()
+                msg = _bridge_call(_fetch_msg(client, cid, mid, q.get("topic", [None])[0]))
                 media = getattr(msg, "media", None)
                 mk = type(media).__name__ if media is not None else ""
                 mime = "video/mp4"
@@ -3266,8 +3113,7 @@ class Handler(BaseHTTPRequestHandler):
 
                     def __init__(self, handler):
                         self.h = handler
-                        self._q = _queue.Queue()
-                        self._pending = 0
+                        self.                        self._pending = 0
                         threading.Thread(
                             target=self._run, daemon=True, name="tgpipe"
                         ).start()
@@ -3304,7 +3150,7 @@ class Handler(BaseHTTPRequestHandler):
                 pipe = _Pipe(self)
 
                 try:
-                    call(_stream_parallel_head(client, msg, pipe), timeout=900)
+                    _bridge_call(_stream_parallel_head(client, msg, pipe), timeout=900)
                     # 等 chunk 全部落完（含写盘）再关 .part 转正，防截断缓存：
                     # 长度与远端 size 不符（中途断开/排空超时）则丢弃 .part，不转正坏缓存
                     pipe.drain(60)
@@ -3460,7 +3306,7 @@ class Handler(BaseHTTPRequestHandler):
         # 按需取 client：/cache/*、/play 等纯本地端点不被迫连 Telegram
         client = None
         if u.path == "/download":
-            client = get_client()
+            client = _bridge_client()
             cid, mid = int(body["chat"]), int(body["id"])
             out = body.get("out")
             key = f"{cid}_{mid}"
@@ -3481,7 +3327,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send({"task": existing})
                     return
             try:
-                msg = call(_fetch_msg(client, cid, mid, body.get("topic")), 20)
+                msg = _bridge_call(_fetch_msg(client, cid, mid, body.get("topic")), 20)
             except Exception:
                 # 取消息超时/报错（如逐话题扫描找不到）：同等取不到——
                 # 直接落一条说人话的 error 任务，别让 worker 再扫一遍话题
@@ -3537,7 +3383,7 @@ class Handler(BaseHTTPRequestHandler):
                 (int(body["topic"]), "") if body.get("topic") else _dl_topic_of(cid, mid))
             TASKS[key] = t
             _save_tasks()
-            _q.put(key)
+            _download_enqueue(key)
             self._send({"task": t})
         elif u.path == "/downloads/delete":
             # 删任务记录 + 文件移入回收站(不硬删,删错了能捞回来)
@@ -3623,10 +3469,10 @@ class Handler(BaseHTTPRequestHandler):
                 removed = _evict_streams_to_cap()
             self._send({"removed": removed, "stats": _cache_stats()})
         elif u.path == "/prefetch":
-            client = get_client()
+            client = _bridge_client()
             if body.get("all"):
                 kicked = []
-                ds = call(client.get_dialogs(limit=200))
+                ds = _bridge_call(client.get_dialogs(limit=200))
                 n = 0
                 for d in ds:
                     n += 1
@@ -3656,7 +3502,7 @@ class Handler(BaseHTTPRequestHandler):
             chat = body.get("chat")
             if chat:
                 # 按频道停：只掐这个频道的预抓 job，别家照跑；游标已落盘，下次可续
-                with _PQ_LOCK:
+                with _PF_LOCK:
                     _PF_STOP_CH.add(int(chat))
                 self._send({"ok": True, "per_channel": True, "chat": int(chat)})
             else:
@@ -3726,11 +3572,6 @@ if __name__ == "__main__":
     finally:
         _probe.close()
 
-    try:
-        get_client()
-    except Exception as exc:
-        # Telegram 一时不稳别把整个服务死在启动期:HTTP 先起来,请求按需重试连接
-        print("[tgview] startup connect deferred: %r" % (exc,), flush=True)
     # 批量缓存自动续跑已停用：缓存改为浏览时顺手落盘（2026-12-26 阿垚决策）
     class _SingleInstanceHTTPServer(ThreadingHTTPServer):
         # 关掉 SO_REUSEADDR（HTTPServer 默认开）：否则 Windows 上
@@ -3739,8 +3580,13 @@ if __name__ == "__main__":
 
     srv = _SingleInstanceHTTPServer(("127.0.0.1", PORT), Handler)
     print("tgview_api listening on 127.0.0.1:%d pid=%d cache=%s" % (PORT, os.getpid(), CACHE_REAL), flush=True)
-    # 缓存队列：绑定成功（= 我是唯一监听者）才加载状态 + 起调度线程；
-    # 看门狗在重启缝隙里抢启的实例会在这之前 bind 失败退出，不会双跑调度
+    # 三路连接 + 缓存队列：绑定成功（= 我是唯一监听者）才建连 + 起调度线程；
+    # 看门狗在重启缝隙里抢启的实例会在这之前 bind 失败退出，不会双跑调度、不会多造连接
     _pf_load_state()
-    EXECUTOR.start_dispatch()  # 绑定成功（唯一监听者）才起调度，防双跑
-    srv.serve_forever()
+    ROADS.start()             # 3 具名槽启动各建一次、终身持有（工厂唯一造连）
+    EXECUTOR.start_dispatch()
+    try:
+        srv.serve_forever()
+    finally:
+        EXECUTOR.close()
+        ROADS.stop()
