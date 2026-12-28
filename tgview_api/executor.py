@@ -1132,9 +1132,10 @@ class QueueExecutor:
         img_q = asyncio.Queue()
         vid_q = asyncio.Queue()
         vm = self.journal.video_min()
+        vid_client = await self._client_for("video")   # 视频 lane 走视频路（REQ-7-1-5）
         lanes = [
             asyncio.ensure_future(self._lane(ctx, qid, img_q, False, client)),
-            asyncio.ensure_future(self._lane(ctx, qid, vid_q, True, client)),
+            asyncio.ensure_future(self._lane(ctx, qid, vid_q, True, vid_client)),
         ]
         try:
             self.journal.touch(qid, drain_pending=len(missing))

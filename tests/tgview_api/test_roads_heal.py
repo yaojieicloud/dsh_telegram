@@ -69,7 +69,7 @@ def test_reconnect_backoff_curve_5_10_30_60_capped_and_waiting_conn_visible():
         assert fut.result(timeout=10) == "ok"
         assert road.backoffs[:5] == [5, 10, 30, 60, 60], "退避 5→10→30→60s 封顶"
         assert "waiting_conn" in road.history
-        assert len(built) == 1 and road.reconnects == 1
+        assert len(built) == 1 and road.reconnects == 0, "启动期重试不计入重连统计"
         assert road.state == "idle"
     finally:
         road.stop()
@@ -265,6 +265,23 @@ def test_front_insert_does_not_cut_running_manual_job():
 
 
 # ---------- 6. 超时不卡队列 ----------
+
+def test_job_returning_non_coroutine_or_raising_sync_does_not_kill_road():
+    connect, built = make_connect()
+    f = roads.ConnectionFactory(connect_fn=connect)
+    m = RoadManager(factory=f)
+    m.start()
+    try:
+        wait_until(lambda: f.live_count() == 3, what="建连")
+        with pytest.raises(TypeError):
+            m.call_sync("imgtxt", lambda c: "not-a-coroutine", timeout=5)
+        with pytest.raises(ValueError):
+            m.call_sync("video", lambda c: (_ for _ in ()).throw(ValueError("sync boom")), timeout=5)
+        assert m.call_sync("browse", _ok(), timeout=5) == "ok"
+        assert all(r.alive for r in m.roads.values()), "路线程不得被同步抛错打死"
+        assert m.roads["imgtxt"].reconnects == 0 and not f.is_broken("imgtxt")
+    finally:
+        m.stop()
 
 def test_job_timeout_raises_and_queue_continues():
     connect, built = make_connect()

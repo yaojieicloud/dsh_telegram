@@ -487,11 +487,12 @@ class Road:
                 pass
 
     async def _main(self):
-        # 启动即建连（各槽启动各建一次、终身持有）
+        # 启动即建连（各槽启动各建一次、终身持有）；启动期尝试不计入"重连"统计
         try:
             await self._ensure_conn()
         except StopIteration:
             return
+        self.reconnects = 0
         while not self._stopping:
             self._ensure_supervisor()
             if self.name in self.factory.halted:
@@ -520,11 +521,13 @@ class Road:
         self._preempting = False
         try:
             coro = job.fn(client)
-        except Exception as exc:           # job 函数本身同步抛错：不能打死路线程
+            if not asyncio.iscoroutine(coro) and not asyncio.isfuture(coro):
+                raise TypeError("road job %s must return a coroutine, got %r" % (job.label, type(coro)))
+            task = asyncio.ensure_future(coro)
+        except Exception as exc:           # job 函数本身同步抛错 / 返回非协程：不能打死路线程
             self._handle_job_error(job, client, exc)
             self._set("idle")
             return
-        task = asyncio.ensure_future(coro)
         self._current = (job, task)
         try:
             if job.timeout:
@@ -863,7 +866,7 @@ class RoadManager:
         return RoadProxy(road, self)
 
     # ---- 图片文本路扫描发现视频 → 登记进视频路队列（REQ-7-1-4） ----
-    def register_video(self, cid, mid, make_job):
+    def register_video(self, cid, mid, make_job, on_cancel=None):
         """登记不下载：视频路按自己的节奏消费（bg=True 受 stop 门控）。
         同 (cid, mid) 只登记一次（图片扫描与显式视频预抓可能同时发现）；登记表有界。"""
         key = (int(cid), int(mid))
@@ -874,7 +877,7 @@ class RoadManager:
             self._reg_order.append(key)
             while len(self._reg_order) > config.SKIP_CAP:
                 self._video_registered.discard(self._reg_order.popleft())
-        self.submit("video", make_job, bg=True, label="pfvid-%s-%s" % key)
+        self.submit("video", make_job, bg=True, label="pfvid-%s-%s" % key, on_cancel=on_cancel)
         return True
 
     def video_registered(self, cid, mid):

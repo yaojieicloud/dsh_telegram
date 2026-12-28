@@ -41,7 +41,7 @@ from telethon.tl.functions.messages import (
 from telethon.tl.functions.channels import GetFullChannelRequest
 
 # 执行核心（REQ-1 重造）：同目录模块；脚本方式运行时 sys.path 含本目录
-from executor import QueueExecutor, download_media_unified
+from executor import QueueExecutor, download_media_unified, _sniff_ext
 # 常量单源（REQ-7-1-1）：端口 / 路径 / 冻结限额全部从 config 读取，本文件不再散落定义
 from config import PORT, SKILL_SESSION, CACHE, CACHE_REAL, VIDEO_PARTS
 
@@ -1468,7 +1468,9 @@ async def _download_parallel(client, msg, target, progress_callback=None, parts=
 
     try:
         await asyncio.gather(*[_part(i) for i in range(nparts)])
-    except Exception:
+    except BaseException:
+        # 含 CancelledError（插队硬砍 / 停机）：先关句柄再删残件，Windows 上否则删不掉；
+        # 未完成文件不转正
         f.close()
         try:
             os.remove(target)
@@ -1477,6 +1479,69 @@ async def _download_parallel(client, msg, target, progress_callback=None, parts=
         raise
     f.close()
     return target
+
+
+async def _download_video_cached(cl, msg, base, verify, progress_callback=None):
+    """视频缓存下载标准（REQ-7-1-5）：分片 VIDEO_PARTS 并行写 {base}.part → 体量校验 → 完验 →
+    原子转正 {base}{ext}；失败/被砍删残件、不转正。base 不带扩展名（与 _media_existing 命名一致）。"""
+    part = base + ".part"
+    size = _msg_size(msg) or 0
+    await _download_parallel(cl, msg, part, progress_callback=progress_callback, parts=VIDEO_PARTS)
+    # 非 document 媒体回退 download_media 时 telethon 会给 .part 自动补扩展名：按候选族定位实际文件
+    actual = next((p for p in _candidate_paths(part) if os.path.getsize(p) > 0), None)
+    if not actual:
+        _remove_cached_part(base)
+        raise IOError("下载无产物")
+    if size and os.path.getsize(actual) != int(size):
+        _remove_cached_part(base)
+        raise IOError(f"size mismatch: {os.path.getsize(actual)} != {size}")
+    ext = _sniff_ext(actual) or ""
+    if ext not in _VIDEO_EXTS:
+        ext = os.path.splitext(actual)[1].lower()
+    if ext not in _VIDEO_EXTS:
+        ext = ".mp4"
+    ok, reason = verify(actual)
+    if not ok:
+        _remove_cached_part(base)
+        raise IOError("完整性校验失败: %s" % reason)
+    target = base + ext
+    os.replace(actual, target)
+    _remove_cached_part(base)
+    return target
+
+
+def _remove_cached_part(base):
+    """硬砍/失败清残件：.part 及并行引擎可能落的同名族，不转正。"""
+    for ext in _MEDIA_EXTS:
+        q = base + ".part" + ext
+        try:
+            if os.path.exists(q):
+                os.remove(q)
+        except OSError:
+            pass
+
+
+async def _fetch_media_to_cache(cl, cid, mid, topic):
+    """/media 在线路径：取消息 → 落 CACHE 规范名 {cid}_{mid}（telethon 补扩展名，_media_existing 兼容）。"""
+    msg = await asyncio.wait_for(_fetch_msg(cl, cid, mid, topic), 90)
+    path = await cl.download_media(msg, file=os.path.join(CACHE, f"{cid}_{mid}"))
+    if not path:
+        raise IOError("下载无产物")
+    return path
+
+
+def _stream_online(cid, mid, topic, pipe, timeout=900, msg=None):
+    """在线播放取块走视频路（REQ-7-1-5）：队首、bg=False（手动行为，不受 /queue stop 影响、不被插队砍）。
+    msg 已取到就直接用（省一次 RPC）；阻塞等整段流结束，失败抛异常由调用方清 .part。"""
+    async def job(cl):
+        m = msg or await asyncio.wait_for(_fetch_msg(cl, cid, mid, topic), 90)
+        if m is None:
+            raise IOError("消息取不到")
+        await _stream_parallel_head(cl, m, pipe, parts_n=VIDEO_PARTS)
+        return m
+
+    return ROADS.submit("video", job, timeout=timeout, bg=False, front=True,
+                        label="stream-%s-%s" % (cid, mid)).result(timeout + 30)
 
 
 async def _stream_parallel_head(client, msg, pipe, parts_n=16, ahead=24):
@@ -1607,7 +1672,8 @@ async def _fetch_msg(client, cid, mid, topic=None):
 
 # ---- 路队列 job（原 _worker_main 的两个分支，改为跑在各自路的 loop 上） ----
 async def _job_pf_media(cl, cid, mid, kind):
-    """预抓单媒体（pfimg=图片文本路 / pfvid=视频路）：统一执行器 .part→校验→原子转正。"""
+    """预抓单媒体：pfimg=图片文本路（统一执行器单路）；pfvid=视频路（单文件分片 VIDEO_PARTS 并行
+    写 .part → 体量校验 → 完验 → 原子转正，失败删残件不转正）。"""
     p = os.path.join(CACHE, f"{cid}_{mid}")
     sk = (cid, mid)
     if _SKIP.get(sk, {}).get("tries", 0) >= 3:
@@ -1622,8 +1688,11 @@ async def _job_pf_media(cl, cid, mid, kind):
             msg = await asyncio.wait_for(cl.get_messages(PeerChannel(cid), ids=mid), 90)
             if msg is None:
                 raise IOError("消息取不到")
-            await download_media_unified(
-                cl, msg, p, verify=_verify_media, idle_timeout=120.0, poll=2.0)
+            if kind == "pfvid":
+                await _download_video_cached(cl, msg, p, _verify_media)
+            else:
+                await download_media_unified(
+                    cl, msg, p, verify=_verify_media, idle_timeout=120.0, poll=2.0)
     except TimeoutError as exc:
         _wlog(f"  idle-skip {kind} {cid}_{mid}: {exc}"[:120])
         _e = _SKIP.get(sk) or {}
@@ -1653,22 +1722,23 @@ async def _job_pf_media(cl, cid, mid, kind):
 
 
 def _pf_enqueue_media(cid, mid, kind):
-    """预抓媒体入对应路队列（bg=True：受 /queue stop 门控）。"""
+    """预抓媒体入对应路队列（bg=True：受 /queue stop 门控）；视频任务被插队硬砍时清 .part 不转正。"""
     road = "imgtxt" if kind == "pfimg" else "video"
+    base = os.path.join(CACHE, f"{cid}_{mid}")
 
     async def job(cl):
         await _job_pf_media(cl, cid, mid, kind)
-    ROADS.submit(road, job, bg=True, label="%s-%s-%s" % (kind, cid, mid))
+    ROADS.submit(road, job, bg=True, label="%s-%s-%s" % (kind, cid, mid),
+                 on_cancel=(lambda: _remove_cached_part(base)) if kind == "pfvid" else None)
 
 
 def _pf_register_video(cid, mid):
     """图片文本路扫描发现视频 → 登记进视频路队列（去重；下载由视频路按自己节奏做）。"""
+    base = os.path.join(CACHE, f"{cid}_{mid}")
 
-    def make_job():
-        async def job(cl):
-            await _job_pf_media(cl, cid, mid, "pfvid")
-        return job
-    return ROADS.register_video(cid, mid, make_job)
+    async def job(cl):
+        await _job_pf_media(cl, cid, mid, "pfvid")
+    return ROADS.register_video(cid, mid, job, on_cancel=lambda: _remove_cached_part(base))
 
 
 async def _job_download(cl, key):
@@ -1727,10 +1797,15 @@ async def _job_download(cl, key):
 
 
 def _download_enqueue(key):
-    """手动下载入视频路队首（插队=硬砍在跑后台缓存任务）。"""
+    """手动下载入视频路队首（插队=硬砍在跑后台缓存任务）；本任务不会被别的手动任务砍。"""
+    with _TASKS_LOCK:
+        t = TASKS.get(key) or {}
+        target = _safe_target(t.get("out") or CACHE, t.get("name") or key, key) if t else os.path.join(CACHE, key)
+
     async def job(cl):
         await _job_download(cl, key)
-    ROADS.submit("video", job, bg=False, front=True, label="dl-" + key)
+    ROADS.submit("video", job, bg=False, front=True, label="dl-" + key,
+                 on_cancel=lambda: _remove_partial(target))
 
 
 _load_tasks()
@@ -2184,8 +2259,9 @@ def _fill_stream_cache(cid, mid, key):
             except Exception:
                 ok = False
         if not ok:
-            client = _bridge_client()
-            msg = _bridge_call(_fetch_msg(client, cid, mid), 120)
+            # 流缓存填充（seek 路径）：取消息 + 分片下载都走视频路（手动行为：队首、不受 stop 门控）
+            msg = ROADS.call_sync("video", lambda c: _fetch_msg(c, cid, mid), timeout=120,
+                                  bg=False, front=True, label="fillmsg-%s-%s" % (cid, mid))
             mime = "video/mp4"
             size = None
             media = getattr(msg, "media", None)
@@ -2195,9 +2271,9 @@ def _fill_stream_cache(cid, mid, key):
             elif type(media).__name__ == "MessageMediaVideo":
                 size = getattr(media.video, "size", None)
             os.makedirs(STREAM_DIR, exist_ok=True)
-            # 并行分片下载（与渐进式播放同款 16 路），不再单路 download_media：
-            # 单路实测 111MB 约 97s，并行约 7s。_download_parallel 失败会删残件并抛错。
-            _bridge_call(_download_parallel(client, msg, part_path, parts=16), 900)
+            # 并行分片下载（VIDEO_PARTS=4，代理按请求数限流）；_download_parallel 失败会删残件并抛错
+            ROADS.call_sync("video", lambda c: _download_parallel(c, msg, part_path, parts=VIDEO_PARTS),
+                            timeout=900, bg=False, front=True, label="fill-%s-%s" % (cid, mid))
             if size and os.path.getsize(part_path) != int(size):
                 raise IOError(f"stream fill size mismatch: {os.path.getsize(part_path)} != {size}")
             os.replace(part_path, cache_path)
@@ -2643,13 +2719,12 @@ class Handler(BaseHTTPRequestHandler):
                     if cid in _banned():
                         self._send({"error": "not cached (banned channel, cache-only)"}, 404)
                         return
-                    client = _bridge_client()
-                    msg = _bridge_call(_fetch_msg(client, cid, mid, q.get("topic", [None])[0]))
-                    # 落 CACHE 规范名（telethon 会补扩展名，_media_existing 兼容）；
-                    # 原来 file=None 落到 CWD：不匹配 {cid}_{mid} 命名，下次仍 miss
-                    path = _bridge_call(client.download_media(
-                        msg, file=os.path.join(CACHE, f"{cid}_{mid}")
-                    ))
+                    topic_q = q.get("topic", [None])[0]
+                    # 原图落缓存 = 图片下载 → 图片文本路（UI 主动点开：队首、不受 stop 门控）
+                    def _job_media(c):
+                        return _fetch_media_to_cache(c, cid, mid, topic_q)
+                    path = ROADS.call_sync("imgtxt", _job_media, timeout=120, bg=False, front=True,
+                                           label="media-%s-%s" % (cid, mid))
                 size = os.path.getsize(path)
                 self._send({"path": path, "size": size})
             elif u.path == "/topics":
@@ -3096,10 +3171,11 @@ class Handler(BaseHTTPRequestHandler):
                 if _seek is not None and _seek > 0:
                     if self._serve_stream_range(cid, mid, _seek):
                         return
-                # 本地三处都 miss 才碰 Telegram：get_client 重建时最多等 60s，
-                # 别让本地播放陪等连接
-                client = _bridge_client()
-                msg = _bridge_call(_fetch_msg(client, cid, mid, q.get("topic", [None])[0]))
+                # 本地三处都 miss 才碰 Telegram：取消息走视频路（队首、手动行为），
+                # 连接未就绪时最多等 STALE 时间，别让本地播放无限陪等
+                topic_q = q.get("topic", [None])[0]
+                msg = ROADS.call_sync("video", lambda c: _fetch_msg(c, cid, mid, topic_q),
+                                      timeout=120, bg=False, front=True, label="streammsg-%s-%s" % (cid, mid))
                 media = getattr(msg, "media", None)
                 mk = type(media).__name__ if media is not None else ""
                 mime = "video/mp4"
@@ -3169,7 +3245,7 @@ class Handler(BaseHTTPRequestHandler):
                 pipe = _Pipe(self)
 
                 try:
-                    _bridge_call(_stream_parallel_head(client, msg, pipe), timeout=900)
+                    _stream_online(cid, mid, topic_q, pipe, msg=msg)
                     # 等 chunk 全部落完（含写盘）再关 .part 转正，防截断缓存：
                     # 长度与远端 size 不符（中途断开/排空超时）则丢弃 .part，不转正坏缓存
                     pipe.drain(60)

@@ -188,9 +188,12 @@ def test_executor_runs_on_imgtxt_road_via_proxy_full_cycle(env):
         p = it["progress"]
         assert (p["imgs"], p["vids"], p["texts"]) == (1, 1, 1)
         img_client = [c for c in m.factory._slots.values() if c.tag.startswith("imgtxt-")][0]
-        assert sorted(d[0] for d in img_client.downloads) == [301, 302], "全部下载都经图片文本路客户端"
-        # 下载跑在图片文本路线程上（代理 marshal），不在 executor 线程
+        vid_client = [c for c in m.factory._slots.values() if c.tag.startswith("video-")][0]
+        assert sorted(d[0] for d in img_client.downloads) == [301], "图片经图片文本路客户端"
+        assert sorted(d[0] for d in vid_client.downloads) == [302], "视频 lane 走视频路客户端（REQ-7-1-5）"
+        # 下载跑在各自路线程上（代理 marshal），不在 executor 线程
         assert all(tid == img_client.thread_id for _, tid in img_client.downloads)
+        assert all(tid == vid_client.thread_id for _, tid in vid_client.downloads)
         files = os.listdir(os.path.join(tmp, "bulk", TITLE, "00_主消息流"))
         assert len([f for f in files if f != "posts.md"]) == 2
     finally:
@@ -243,7 +246,7 @@ def test_imgtxt_scan_registers_videos_into_video_queue_without_downloading(tmp_p
     sys.modules.pop("server", None)
     importlib.reload(config)
     server = importlib.import_module("server")
-    msgs = [FakeMsg(1, MessageMediaPhoto()), FakeMsg(2, MessageMediaVideo()),
+    msgs = [FakeMsg(1, MessageMediaPhoto()), FakeMsg(2, MessageMediaVideo(size=1024)),
             FakeMsg(3, None, "文本")]
     server.ROADS.factory._connect = make_media_connect(msgs, {None: list(msgs)})
     server.ROADS.start()
