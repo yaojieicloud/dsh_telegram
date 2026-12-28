@@ -113,11 +113,11 @@
 6. 本需求文档状态更新（→ 已完成）与 `docs/requirements/INDEX.md`；
 7. 期间若建立 README.md / docs/overview.md / docs/PROGRESS.md 等入口文档，一并同步（注：README/overview/PROGRESS 已于 /init 建立，同步清单第 7 条实际生效）。
 
-## 10. 待拍板决策项（阻塞设计阶段）
+## 10. 待拍板决策项（阻塞设计阶段）——2026-12-28 销账
 
-1. **范围确认**：按"执行核心重造 + 壳保留"执行（§6 口径），还是全部推倒重写；
-2. **当前运行中条目**（条目 2 排水中，含 25 个子分组待走）：等自然跑完再动工，还是现在停止（代价：重启后重扫 86 页 RPC 约数分钟，无数据损失）；
-3. **测试烈度**：验收标准 1/2 依赖真频道 kill -9 强杀测试，确认接受。
+1. **范围确认** ✅已决：按"执行核心重造 + 壳保留"执行（§6 口径）——设计 REQ-1-1 按此口径确认（门②通过 2026-12-27）；
+2. **当前运行中条目** ✅已决：等自然跑完再动工——条目 1 已跑完交棒、条目 2 排水实测（见 docs/tasks/REQ-1-1-5.md 2026-12-27 记录）；
+3. **测试烈度** ✅已决：接受——kill -9 强杀实测已执行（排水相 ×2 通过，见 docs/tasks/REQ-1-1-5.md）。
 
 ## 11. 遗留事项（随本需求 P0 任务处理）
 
@@ -128,5 +128,53 @@
 ## 12. 状态
 
 - 梳理状态：✅已确认（2026-12-27 确认门①通过，阿垚指令"落盘进入设计"）
-- 设计状态：0/1（REQ-1-1 设计稿待确认②）
-- 任务状态：0/0
+- 设计状态：1/1 ✅（REQ-1-1 门②通过 2026-12-27）
+- 任务状态：5/7（REQ-1-1-1~4、6 已完成；REQ-1-1-5 进行中——剩子分组相；REQ-1-1-7 待开发）
+- 2026-12-28 新增严重缺陷：见 §13 / `docs/issues/BUG-2.md`（🔴待解决，服务已停机止血；修复方案收敛为 REQ-7）
+
+## 13. 2026-12-28 严重事故补充记录（BUG-2，待解决）
+
+> 阿垚 2026-12-28 指令：先停机、不修代码；把问题单与梳理记入文档，等工作流程与工作规范整理完成后按规范推进。本节为证据与现状归档，不构成修复实施。
+
+### 13.1 事故概况
+
+- 时间：2026-12-28 13:36 发现；13:48–13:53 止血停机。
+- 现象：物理内存 64 GB 已用 56.6 GB（87.2%），可用 8.3 GB；**提交内存 126.5 / 127.6 GB（99.1%）**。占用大头是 `tgview_api\server.py`（PID 31480，2026-12-27 22:12:13 启动）：提交 31,632.3 MiB、私有字节 31,632.3 MiB、常驻物理内存仅 818.8 MiB、15 线程、306 句柄。
+- 历史佐证：Argus 记录 2026-12-28 09:13–09:53 高内存事件中 python.exe 占 84.1%，物理内存峰值 95.7%。
+
+### 13.2 关键辨析：缓存落盘与内存水位是两回事
+
+- 缓存确实在盘上：`D:\dsh-tgview-cache` 下 `bulk` 106.8 GB、`streams` 2.5 GB、`trash` 0.31 GB、`mirror` 0.03 GB；最大镜像 JSON 1.8 MB；`CACHE_CAP_BYTES = 200 GB`。没有任何缓存内容常驻内存。
+- 31.5 GB 是 CPython 堆水位：`NtQueryVirtualMemory` 扫描 PID 31480，`MEM_PRIVATE / PAGE_READWRITE` 合计 31,568.4 MiB，其中 **31,361 个约 1.000 MiB 的块**，无单个超大分配；抽样块头为标准 CPython `pymalloc` `pool_header`（`ref.count=255`、`freeblock=NULL`、`nextpool/prevpool` 自指、`arenaindex=1113`、`szidx=3`、`maxnextoffset=0x3FC0`）。对象释放后 CPython 在 Windows 上不归还空 arena，commit 只涨不跌；Windows 按 commit 计额度，于是实际只占 0.8 GB 物理内存的进程把整机提交额度顶满。
+
+### 13.3 根因链（已验证事实 / 推断）
+
+**已验证：**
+
+1. `server-auto.log`（73,618,332 字节，54 次启动）存在百万级异常风暴：`Server closed the connection: [WinError 64]` **345,693 次**、`readexactly()` 并发冲突 37,878 次、`WinError 64` 11,752 次、`Traceback` 6,583 次、`Unhandled error` 3,151 次；并连续刷屏 `MsgidDecreaseRetryError: The request should be retried with a lower message ID (caused by GetUsersRequest)` 与 `Server resent the older message ..., ignoring`，夹杂 `[bulkq]` / `[bulk]` 任务日志。
+2. 同一个 `SKILL_SESSION`（`C:\Users\Yaojie\.dsh\skills\tg-download\session.txt`）被多处独立客户端共用：`server.py:get_client()`（L1966–1990，断线即销毁重建）、`server.py:_worker_main()`（L1624–1660，5 路独立 loop + client）、`gentle_cache.py`（L330–335）。
+3. 无上限小累积点：`_FILLS`（L2296/L2441）、`_DL_LOCKS`（L209）、`executor.py` 的 `self._logs`（L885）。量级不足以解释 31 GB，但属同类资源治理缺口。
+
+**推断（待受控复现确认）：** 同 session 多路并发建连导致 msg_id 与服务器失步 → `MsgidDecreaseRetryError` 无限重试 + 服务器反复掐断连接 → 每轮产生海量短命 Python 对象（异常/traceback/日志/加解密缓冲）→ pymalloc 水位被顶高且不归还 → commit 永久滞留。具体贡献最大的代码路径需加 `tracemalloc` 或分段复现定位。
+
+> **2026-12-28 修订（BUG-2 §2.3 全量日志统计）**：主因更正为**本地代理（CokeCloud 127.0.0.1:7897）限流**导致的 HTTP 429（547,231 次）；`MsgidDecreaseRetryError` msg_id 失序（11,730 次）降为次因；Telegram 侧 `FLOOD_WAIT`/`SLOW_MODE_WAIT` 0 次（TG 侧从未限流）。各放大路径对 31.5 GB 的贡献占比待受控复现测定（见 docs/issues/BUG-2.md §2.6）。
+
+### 13.4 与 REQ-1 既有结构性根因的关系
+
+REQ-1 已重造执行核心（Journal phase 状态机 + Supervisor + 统一执行器），但**连接层与资源边界仍沿用旧结构**：单 session 多路建连、断线即重建无退避、异常无熔断、日志无轮转、宿主看门狗无资源上限。本次事故暴露的是 REQ-1 §3「结构上不允许无声失效」在**连接生命周期与内存资源维度**的缺口，属 REQ-1 未覆盖范围，须单独立项按规范推进。
+
+### 13.5 止血现状与硬约束
+
+- 已禁用 `include:dsh-tgview` 插件（`clearInterval` 停掉 `index.js` 60 秒看门狗），终止 PID 31480；复查端口 35999 无监听、无 `server.py` 进程复活。
+- 内存回血：commit 126.5 → 94.0 GB；物理已用 56.6 → 49.9 GB；可用 8.3 → 15.0 GB；磁盘缓存与状态文件完好。
+- **硬约束**：BUG-2 修复并按规范验收通过前，不得重新启用插件或手动拉起 `server.py`。
+
+### 13.6 待办修复方向（未实施）
+
+1. 连接收敛：全局单主连接，worker 共用主客户端或各自独立 session；`get_client()` 断线重建加退避；
+2. 异常熔断：`MsgidDecreaseRetryError` / `WinError 64` 连续失败即停 worker 并告警，断连日志降噪；
+3. 资源收口：`_FILLS` / `_DL_LOCKS` / `executor._logs` 加上限，`server-auto.log` 轮转；
+4. 宿主护栏：`index.js` 看门狗加启动次数 / 提交内存上限熔断；
+5. 验证：受控长跑监控 commit 与连接错误计数，稳定后再恢复插件。
+
+完整问题单见 `docs/issues/BUG-2.md`。
