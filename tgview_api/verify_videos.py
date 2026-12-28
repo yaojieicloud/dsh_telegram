@@ -54,7 +54,8 @@ def check(path):
         r = subprocess.run(
             [FFPROBE, "-v", "error", "-show_entries", "stream=codec_type",
              "-of", "json", path],
-            capture_output=True, timeout=20)
+            capture_output=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
         return False, "probe-timeout"
     except OSError as exc:

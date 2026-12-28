@@ -19,6 +19,9 @@ import subprocess
 import sys
 import threading
 
+# Windows：spawn 控制台程序（ffprobe/ffmpeg）时不弹新控制台窗口；非 Windows 为 0（无害）
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 # 看门狗拉起的进程 stdout 是 gbk：频道名带 emoji 会炸 print（_bulk_run 曾因此 FATAL）
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -782,7 +785,7 @@ def _bulk_thumb(cid, mid):
             r = subprocess.run(
                 [ff, "-y", "-ss", "1", "-i", bp, "-frames:v", "1",
                  "-vf", "scale=320:-2", "-q:v", "5", poster],
-                timeout=30, capture_output=True)
+                timeout=30, capture_output=True, creationflags=_NO_WINDOW)
             if r.returncode == 0 and os.path.exists(poster) and os.path.getsize(poster) > 0:
                 return poster
         except Exception:
@@ -865,7 +868,8 @@ def _verify_media(path):
         return True, ""   # 没探针就别误杀
     try:
         r = subprocess.run([ff, "-v", "error", "-show_entries", "stream=codec_type",
-                            "-of", "json", path], capture_output=True, timeout=25)
+                            "-of", "json", path], capture_output=True, timeout=25,
+                           creationflags=_NO_WINDOW)
     except subprocess.TimeoutExpired:
         return False, "probe-timeout"
     except OSError:
