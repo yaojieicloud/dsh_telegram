@@ -36,9 +36,9 @@ CID, MID_BG, MID_MANUAL, MID_PLAY = 333, 11, 12, 13
 @pytest.fixture
 def server(tmp_path, monkeypatch):
     monkeypatch.setenv("TGVIEW_CACHE", str(tmp_path))
-    sys.modules.pop("server", None)
+    sys.modules.pop("app", None)
     importlib.reload(config)
-    srv = importlib.import_module("server")
+    srv = importlib.import_module("app")
     srv._verify_media = lambda p: (True, "")      # 假视频零字节：不跑真 ffprobe
     yield srv, tmp_path
     srv.ROADS.stop()

@@ -246,9 +246,9 @@ def _slow_page(rows):
 
 def test_imgtxt_scan_registers_videos_into_video_queue_without_downloading(tmp_path, monkeypatch):
     monkeypatch.setenv("TGVIEW_CACHE", str(tmp_path))
-    sys.modules.pop("server", None)
+    sys.modules.pop("app", None)
     importlib.reload(config)
-    server = importlib.import_module("server")
+    server = importlib.import_module("app")
     msgs = [FakeMsg(1, MessageMediaPhoto()), FakeMsg(2, MessageMediaVideo(size=1024)),
             FakeMsg(3, None, "文本")]
     server.ROADS.factory._connect = make_media_connect(msgs, {None: list(msgs)})

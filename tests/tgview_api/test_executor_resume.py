@@ -162,7 +162,7 @@ def test_kill_during_scan_resumes_from_cursor(stack):
 def test_queue_stop_pauses_cache_consumption_and_start_resumes(stack):
     msgs = _msgs()
     m, tmp = stack(msgs, slow_second=True)
-    import server
+    import app as server                      # 服务模块（FastAPI 迁移后业务在 app.py）
     try:
         server.ROADS = m                       # 挂接辅助走本测试的三路栈
         ex = make_ex(m, tmp)

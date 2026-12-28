@@ -112,9 +112,9 @@ def make_video_connect(msgs, **client_kw):
 def srv(tmp_path, monkeypatch):
     """临时缓存目录 + 假连接的 server 模块（ROADS 已启动）。"""
     monkeypatch.setenv("TGVIEW_CACHE", str(tmp_path))
-    sys.modules.pop("server", None)
+    sys.modules.pop("app", None)
     importlib.reload(config)
-    server = importlib.import_module("server")
+    server = importlib.import_module("app")
     # 单测不跑真 ffprobe（假视频是零字节）：完验换宽松校验，转正/残件逻辑照旧
     server._verify_media = lambda p: (True, "")
     yield server, tmp_path

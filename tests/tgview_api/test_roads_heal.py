@@ -322,9 +322,9 @@ def test_stop_releases_all_connections():
 def test_server_wiring_routes_prefetch_and_manual_download_to_roads(tmp_path, monkeypatch):
     import importlib
     monkeypatch.setenv("TGVIEW_CACHE", str(tmp_path))
-    sys.modules.pop("server", None)
+    sys.modules.pop("app", None)
     importlib.reload(config)          # 原地重载：CACHE 等路径按临时目录重算，roads 持有的引用不变
-    server = importlib.import_module("server")
+    server = importlib.import_module("app")
     try:
         assert isinstance(server.ROADS, RoadManager)
         assert not hasattr(server, "_worker_main") and not hasattr(server, "_PREFETCH")
