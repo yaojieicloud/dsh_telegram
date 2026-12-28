@@ -46,12 +46,14 @@ def main():
     server = uvicorn.Server(uvicorn.Config(_app.app, host=HOST, port=PORT, log_level="warning", access_log=False))
     _app.HALT["shutdown"] = lambda: setattr(server, "should_exit", True)
     _app.write_pid()                   # server.pid 纯整数 PID（看门狗验身用）
+    _app.start_mem_guard()             # 内存自保护：commit > 阈值 → 告警 + 标记停 exit 87（不自动重启）
     print("tgview_api listening on %s:%d pid=%d cache=%s" % (HOST, PORT, os.getpid(), CACHE_REAL), flush=True)
     code = 0
     try:
         server.run()
     finally:
         code = int(_app.HALT["pending"] or 0)   # 86 = 429 标记停，87 = 内存标记停，0 = 正常/宿主停止
+        _app.stop_mem_guard()
         _app.EXECUTOR.close()
         _app.ROADS.stop()
         _app.remove_pid()

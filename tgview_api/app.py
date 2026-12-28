@@ -2073,6 +2073,98 @@ def halt_hook(reason, wait_seconds):
 set_halt_hook(halt_hook)
 
 
+# ---------------- 内存自保护（REQ-7-1-10） ----------------
+def commit_bytes():
+    """本进程 commit 字节数：Windows 取 GetProcessMemoryInfo.PagefileUsage（提交电荷，非工作集）；
+    其他平台回退 psutil 私有字节；都拿不到返回 0（不误判）。"""
+    try:
+        import ctypes
+        import ctypes.wintypes as _w
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [("cb", _w.DWORD), ("PageFaultCount", _w.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+            return int(pmc.PagefileUsage)
+    except Exception:
+        pass
+    try:
+        import psutil
+        return int(psutil.Process().memory_info().private or psutil.Process().memory_info().vms)
+    except Exception:
+        return 0
+
+
+def memory_alert_text(limit_bytes):
+    """内存标记停告警文案（中文；可见弹窗由宿主 index.js 在 exit 87 时发出，这里记日志 + 钩子）。"""
+    return ("tgview 服务内存超过 %.1f GiB，已干净停（进度存盘、断点可续）。看门狗不会自动重启："
+            "请在方便时重新启用插件，或点「重新启动服务」。" % (limit_bytes / 1024 ** 3))
+
+
+class MemGuard(threading.Thread):
+    """服务自盯 commit：每 interval 秒采样；超过 limit_bytes → 告警（alert 钩子）+ halt_hook("memory_limit", 0)
+    （写 halt_reason.json + 进度落盘 + 请 uvicorn 干净停 → exit 87）。只触发一次；绝不 execv/自拉起。"""
+
+    def __init__(self, limit_bytes=None, interval=None, measure=None, alert=None):
+        super().__init__(daemon=True, name="tgv-memguard")
+        self.limit_bytes = int(limit_bytes if limit_bytes is not None else config.MEM_COMMIT_LIMIT_BYTES)
+        self.interval = float(interval if interval is not None else config.MEM_CHECK_INTERVAL_S)
+        self.measure = measure or commit_bytes
+        self.alert_fn = alert or (lambda msg: logging.getLogger("tgview.mem").error(msg))
+        self.stop_event = threading.Event()
+        self.samples = []
+        self.triggered = 0
+        self.last_alert = ""
+
+    def stop(self):
+        self.stop_event.set()
+
+    def check_once(self):
+        v = int(self.measure() or 0)
+        self.samples.append(v)
+        if v > self.limit_bytes:
+            self.triggered += 1
+            self.last_alert = memory_alert_text(self.limit_bytes)
+            try:
+                self.alert_fn(self.last_alert)
+            except Exception:
+                pass
+            halt_hook("memory_limit", 0)
+            return True
+        return False
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                if self.check_once():
+                    return
+            except Exception as exc:
+                logging.getLogger("tgview.mem").warning("mem guard sample failed: %r", exc)
+            self.stop_event.wait(self.interval)
+
+
+MEM_GUARD = [None]
+
+
+def start_mem_guard(**kw):
+    """启动内存自监控（幂等）；server.py 在服务起来后调用。"""
+    if MEM_GUARD[0] is None or not MEM_GUARD[0].is_alive():
+        MEM_GUARD[0] = MemGuard(**kw)
+        MEM_GUARD[0].start()
+    return MEM_GUARD[0]
+
+
+def stop_mem_guard():
+    if MEM_GUARD[0] is not None:
+        MEM_GUARD[0].stop()
+
+
 # ---------------- 日志轮转（REQ-7-1-9） ----------------
 def setup_logging():
     """Python 自管 RotatingFileHandler：LOG_FILE（缓存目录 server.log），maxBytes = LOG_MAX_MB×1024²，
