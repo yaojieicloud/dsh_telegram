@@ -1218,23 +1218,31 @@ def _pf_walk(cid, cl, kind, before, floor, record_scan_at=False, acc=None, upd=_
         total_msgs += len(rows)
         acc["msgs"] += len(rows)
         page = []
+        vids = []
         for m in msgs:
             if floor is not None and m.id < floor:
                 continue  # 增量窗口外：已缓存且不在重叠区
             media = getattr(m, "media", None)
             mk = type(media).__name__ if media is not None else ""
+            is_img = mk == "MessageMediaPhoto"
+            is_vid = mk == "MessageMediaVideo" or (
+                mk == "MessageMediaDocument"
+                and (getattr(media.document, "mime_type", "") or "").startswith("video/"))
             if kind == "img":
-                hit = mk == "MessageMediaPhoto"
+                # 图片文本路扫描：图片自己下；发现视频只登记进视频路队列，不顺手下（REQ-7-1-4）
+                if is_vid and not _media_existing(cid, m.id):
+                    vids.append(m.id)
+                hit = is_img
             else:
-                hit = mk == "MessageMediaVideo" or (
-                    mk == "MessageMediaDocument"
-                    and (getattr(media.document, "mime_type", "") or "").startswith("video/"))
+                hit = is_vid
             if hit and not _media_existing(cid, m.id):
                 page.append(m.id)
         acc["media"] += len(page)
         upd(cid, msgs=acc["msgs"], **{media_key: acc["media"]})
         for mid in page:
             _pf_enqueue_media(cid, mid, "pfimg" if kind == "img" else "pfvid")
+        for mid in vids:
+            _pf_register_video(cid, mid)
         before_out = page_min
         if floor is None:
             _pf_persist(cid, **{pfx + "cursor": before_out, pfx + "msgs": acc["msgs"],
@@ -1653,6 +1661,16 @@ def _pf_enqueue_media(cid, mid, kind):
     ROADS.submit(road, job, bg=True, label="%s-%s-%s" % (kind, cid, mid))
 
 
+def _pf_register_video(cid, mid):
+    """图片文本路扫描发现视频 → 登记进视频路队列（去重；下载由视频路按自己节奏做）。"""
+
+    def make_job():
+        async def job(cl):
+            await _job_pf_media(cl, cid, mid, "pfvid")
+        return job
+    return ROADS.register_video(cid, mid, make_job)
+
+
 async def _job_download(cl, key):
     """手动下载任务（视频路，队首插队，bg=False 不受 /queue stop 影响）。"""
     with _TASKS_LOCK:
@@ -1838,9 +1856,10 @@ set_halt_hook(_halt_hook)
 # 见 executor.py。HTTP 契约由 _queue_snapshot_v2 兼容层维持（client.js 零改动）。
 
 
-def _queue_client_factory():
-    """条目协程用的"客户端"= 图片文本路代理：调用 marshal 到该路 loop（K6 改为按路取）。"""
-    return ROADS.proxy("imgtxt")
+def _queue_client_factory(road):
+    """条目协程用的"客户端"= 对应路的代理（imgtxt=扫描/图片，video=视频 lane）：
+    调用 marshal 到该路 loop；executor 内部状态机不变（REQ-7-1-4/5/6 注入点）。"""
+    return ROADS.proxy(road)
 
 
 async def _queue_pager(cid, scope, cursor):
@@ -1880,7 +1899,7 @@ EXECUTOR = QueueExecutor(
     journal_path=QUEUE_JSON,
     mirror_dir=MIRROR_DIR,
     bulk_root=BULK_ROOT,
-    client_factory=lambda: _queue_client_factory(),
+    client_factory=_queue_client_factory,
     peer_factory=lambda cid: PeerChannel(cid),
     pager=_queue_pager,
     list_topics=_queue_list_topics,

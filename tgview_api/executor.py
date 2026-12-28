@@ -22,6 +22,7 @@
 import asyncio
 import concurrent.futures
 import glob
+import inspect
 import json
 import os
 import random
@@ -921,6 +922,26 @@ class QueueExecutor:
             except Exception as exc:
                 self._log("[dispatch] %s: %s" % (type(exc).__name__, exc))
 
+    # ---- 依赖注入：按路取连接（REQ-7-1-4/5/6） ----
+    def _client_for(self, road):
+        """从 client_factory 按路取"客户端"（imgtxt=扫描/图片 lane，video=视频 lane）。
+        工厂接受 road 参数就传；零参工厂（REQ-1 假客户端单测/旧接线）原样调用，保持兼容。
+        返回物可以是真 client，也可以是 roads.RoadProxy（调用 marshal 到该路 loop）。"""
+        async def _get():
+            try:
+                fn = self._client_factory
+                n = len([p for p in inspect.signature(fn).parameters.values()
+                         if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL)
+                         and (p.default is p.empty or p.kind is p.VAR_POSITIONAL)])
+            except (TypeError, ValueError):
+                n = 0
+            if n >= 1:
+                r = fn(road)
+            else:
+                r = fn()
+            return await r if inspect.isawaitable(r) else r
+        return _get()
+
     # ---- 内部：协程（条目执行） ----
     async def _guarded(self, fn):
         """RPC 守卫：单次封顶 rpc_timeout；FloodWait 短退让重试一次。"""
@@ -948,7 +969,7 @@ class QueueExecutor:
         cid = int(item["cid"])
         topic = item.get("topic")
         ctx = _RunCtx(self, qid)
-        client = await self._client_factory()
+        client = await self._client_for("imgtxt")   # 扫描 / 图片 lane / 批量取消息走图片文本路
         peer = self._peer_factory(cid)
         root = os.path.join(self.bulk_root, _sanitize(item.get("title") or str(cid), 60))
         self._set_base_stats(qid, root)

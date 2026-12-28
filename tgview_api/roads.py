@@ -28,6 +28,7 @@ log = logging.getLogger("tgview.roads")
 ROADS = ("imgtxt", "video", "browse")
 ROAD_STATES = ("idle", "working", "waiting_conn", "circuit_open", "halted")
 CONNECT_TIMEOUT_S = 60.0
+RPC_TIMEOUT_S = 90.0       # 单次路任务（RPC/下载调用）封顶，沿用 REQ-1 的 90s 口径；长任务显式传 timeout
 
 
 # ---- 异常语义 ----
@@ -271,6 +272,23 @@ class ConnectionFactory:
 # =====================================================================
 # 路线程
 # =====================================================================
+class _JobFuture(concurrent.futures.Future):
+    """提交给路的 Future：cancel() 联动路队列——排队中则出队作废，在跑则 cancel 其 asyncio task
+    （telethon 取消失效的悬空协程由 job.timeout 兜底回收）。"""
+
+    def __init__(self, road):
+        super().__init__()
+        self._road = road
+
+    def cancel(self):
+        if self.done():
+            return False
+        self._road._cancel_job(self)       # 排队中出队作废 / 在跑则 cancel task
+        if self.running():
+            return True
+        return super().cancel()
+
+
 class _Job:
     __slots__ = ("fn", "fut", "timeout", "bg", "on_cancel", "label")
 
@@ -337,7 +355,7 @@ class Road:
     def submit(self, fn, *, timeout=None, bg=True, front=False, on_cancel=None, label=""):
         """提交 job；返回 concurrent.futures.Future。front=True 插队：
         若在跑的是后台任务则硬砍（cancel + on_cancel 清 .part），本 job 紧接着执行。"""
-        fut = concurrent.futures.Future()
+        fut = _JobFuture(self)
         job = _Job(fn, fut, timeout, bg, on_cancel, label or getattr(fn, "__name__", "job"))
         with self._cond:
             if self._stopping:
@@ -351,6 +369,19 @@ class Road:
         if front:
             self._preempt_bg()
         return fut
+
+    def _cancel_job(self, fut):
+        """Future.cancel() 联动：排队中的 job 出队；在跑的 job cancel 其 asyncio task。"""
+        with self._cond:
+            for j in self._queue:
+                if j.fut is fut:
+                    self._queue.remove(j)
+                    return
+        cur = self._current
+        if cur is not None and cur[0].fut is fut and not cur[1].done():
+            loop = self._loop
+            if loop is not None:
+                loop.call_soon_threadsafe(cur[1].cancel)
 
     def _preempt_bg(self):
         """硬砍在跑的后台任务（只在在跑任务是 bg 时）。"""
@@ -487,7 +518,13 @@ class Road:
     async def _run_job(self, job, client):
         self._set("working")
         self._preempting = False
-        task = asyncio.ensure_future(job.fn(client))
+        try:
+            coro = job.fn(client)
+        except Exception as exc:           # job 函数本身同步抛错：不能打死路线程
+            self._handle_job_error(job, client, exc)
+            self._set("idle")
+            return
+        task = asyncio.ensure_future(coro)
         self._current = (job, task)
         try:
             if job.timeout:
@@ -700,9 +737,10 @@ class RoadProxy:
                 fut.set_exception(exc)
 
         def _cancel():
-            cf.cancel()
+            cf.cancel()          # 排队中出队 / 在跑 cancel task（悬空协程再由 RPC_TIMEOUT_S 兜底）
 
-        cf = self._manager.submit(self.road, fn, bg=True, label=label or "proxy")
+        cf = self._manager.submit(self.road, fn, bg=True, label=label or "proxy",
+                                  timeout=RPC_TIMEOUT_S)
         fut.add_done_callback(lambda f: _cancel() if f.cancelled() else None)
         cf.add_done_callback(lambda c: loop.call_soon_threadsafe(_done, c))
         return fut
@@ -727,6 +765,9 @@ class RoadManager:
         self._stopping = False
         self._aux_loop = None
         self._aux_thread = None
+        self._reg_lock = threading.Lock()
+        self._video_registered = set()
+        self._reg_order = collections.deque()
 
     # ---- 门控（只拦两条缓存路 imgtxt / video 的后台任务；浏览路不受 /queue stop 影响） ----
     def _bg_gated(self, road):
@@ -820,6 +861,25 @@ class RoadManager:
 
     def proxy(self, road):
         return RoadProxy(road, self)
+
+    # ---- 图片文本路扫描发现视频 → 登记进视频路队列（REQ-7-1-4） ----
+    def register_video(self, cid, mid, make_job):
+        """登记不下载：视频路按自己的节奏消费（bg=True 受 stop 门控）。
+        同 (cid, mid) 只登记一次（图片扫描与显式视频预抓可能同时发现）；登记表有界。"""
+        key = (int(cid), int(mid))
+        with self._reg_lock:
+            if key in self._video_registered:
+                return False
+            self._video_registered.add(key)
+            self._reg_order.append(key)
+            while len(self._reg_order) > config.SKIP_CAP:
+                self._video_registered.discard(self._reg_order.popleft())
+        self.submit("video", make_job, bg=True, label="pfvid-%s-%s" % key)
+        return True
+
+    def video_registered(self, cid, mid):
+        with self._reg_lock:
+            return (int(cid), int(mid)) in self._video_registered
 
     def is_connected(self, road):
         try:
