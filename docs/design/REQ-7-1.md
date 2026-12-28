@@ -134,20 +134,43 @@ server.py（单进程，薄入口：读配置 + 起 uvicorn）
 ### 4.1 测试覆盖映射
 
 > 验收用例（用例会话写，tests/）+ 开发单元/Mock/E2E（任务单 §4）两层都覆盖每条不变量；测试会话验收按本节查覆盖。
+> 2026-12-28 用例会话填入：11 条不变量与 REQ-7 §7 的 10 条验收标准均已映射。验收用例为文档承诺的验收契约测试，共 38 条；
+> 当前 config.py/roads.py/app.py 尚未实现，其中 7 个验收文件收集期预期报 ModuleNotFoundError（config/roads/app），
+> 其余 4 个验收文件（12 条用例）收集为绿；开发实现后由测试会话执行。「是否覆盖」列指两层用例是否已映射，非已执行通过。
+> 开发测试文件名取各任务单 §4 预留名（归开发会话）；E2E 均标 `@pytest.mark.e2e` 且使用临时缓存目录（不碰 D:\dsh-tgview-cache），
+> e2e marker 注册归 REQ-7-1-11（未注册前仅产生 PytestUnknownMarkWarning 警告）。
 
-| 不变量/失败用例 | 对应测试用例 | 所属任务单 | 是否覆盖 |
-|------------------|--------------|------------|----------|
-| 1 第 4 次建连报错+停 | 验收用例（用例会话）+ 开发 Mock/E2E | REQ-7-1-K2/K7 | ⏳ |
-| 2 路连接死退避重连+队列显式等待 | 验收用例 + 开发 Mock | REQ-7-1-K2 | ⏳ |
-| 3 查新超时→本地+_stale | 验收用例 + 开发 Mock/E2E | REQ-7-1-K3 | ⏳ |
-| 4 429 风暴退避+熔断+不棘轮 | 验收用例 + 开发 Mock + soak | REQ-7-1-K2/K3 + soak | ⏳ |
-| 5 _Pipe 背压内存有界 | 验收用例 + 开发 E2E | REQ-7-1-K9 | ⏳ |
-| 6 路崩监督重启+续跑 | 验收用例 + 开发 Mock | REQ-7-1-K2 | ⏳ |
-| 7 看门狗杀干净再拉起+封顶 | 验收用例 + 开发 E2E | REQ-7-1-K8 | ⏳ |
-| 8 内存自保护自重启+phase 恢复 | 验收用例 + 开发 Mock/E2E | REQ-7-1-K10 | ⏳ |
-| 9 插队硬砍+状态一致 | 验收用例 + 开发 E2E | REQ-7-1-K5 | ⏳ |
-| 10 kill -9 phase 恢复 | 验收用例（回归）+ 开发 E2E | REQ-7-1-K6 + soak | ⏳ |
-| 11 drain/scan 幂等续跑 | 验收用例（回归）+ 开发 Mock | REQ-7-1-K6 | ⏳ |
+| 不变量/失败用例 | 验收用例（文件::函数） | 开发测试（任务单 §4 命令） | 所属任务单 | 是否覆盖 |
+|------------------|------------------------|----------------------------|------------|----------|
+| 1 第 4 次建连报错+停 | `tests/tgview_api/test_acceptance_config_and_factory.py::test_fourth_connection_errors_and_stops_factory`<br>`tests/tgview_api/test_acceptance_config_and_factory.py::test_factory_creates_three_slots_and_reuses_singletons`<br>`tests/e2e/test_acceptance_user_journey.py::test_e2e_mixed_ui_and_download_load_never_creates_fourth_connection`<br>`tests/tgview_api/test_acceptance_static_guards.py::test_no_gentle_cache_references_in_source` | `pytest tests/tgview_api/test_roads_factory.py tests/tgview_api/test_roads_heal.py`（K2）<br>`pytest tests/tgview_api/test_config.py`（K1） | REQ-7-1-K1/K2（端点接线 K7） | ✅已映射（待实现后执行） |
+| 2 路连接死退避重连+队列显式等待 | `tests/tgview_api/test_acceptance_roads_heal_contract.py::test_reconnect_backoff_curve_5_10_30_60_capped`<br>`tests/tgview_api/test_acceptance_roads_heal_contract.py::test_disconnected_road_queue_waits_visible_and_auto_resumes`<br>`tests/tgview_api/test_acceptance_browse_contract.py::test_browse_road_disconnected_serves_local_and_no_fourth_conn` | `pytest tests/tgview_api/test_roads_factory.py tests/tgview_api/test_roads_heal.py`（K2） | REQ-7-1-K2 | ✅已映射（待实现后执行） |
+| 3 查新超时→本地+_stale | `tests/tgview_api/test_acceptance_browse_contract.py::test_browse_check_new_timeout_15s_local_stale_and_queue_continues`<br>`tests/tgview_api/test_acceptance_browse_contract.py::test_browse_concurrent_ui_requests_in_flight_one_fifo` | `pytest tests/tgview_api/test_browse_road.py`（K3）<br>`pytest tests/tgview_api/test_endpoint_contract.py`（K7，additive 契约） | REQ-7-1-K3/K7 | ✅已映射（待实现后执行） |
+| 4 429 风暴退避+熔断+不棘轮 | `tests/tgview_api/test_acceptance_roads_heal_contract.py::test_429_storm_backoff_and_circuit_breaker_pauses_isolated`<br>`tests/e2e/test_acceptance_soak_and_perf.py::test_e2e_soak_two_channels_drain_commit_flat_no_429_storm`<br>`tests/tgview_api/test_acceptance_resource_caps.py::test_dl_locks_container_bounded` | `pytest tests/tgview_api/test_roads_factory.py tests/tgview_api/test_roads_heal.py`（K2）<br>`pytest tests/tgview_api/test_resource_caps.py`（K9）<br>`pytest -m e2e` + soak harness ≥24h（K11） | REQ-7-1-K2/K9 + soak（K11） | ✅已映射（待实现后执行；soak 真机长跑由测试会话执行） |
+| 5 _Pipe 背压内存有界 | `tests/tgview_api/test_acceptance_resource_caps.py::test_pipe_backpressure_blocks_writer_when_client_paused` | `pytest tests/tgview_api/test_resource_caps.py`（K9） | REQ-7-1-K9 | ✅已映射（待实现后执行） |
+| 6 路崩监督重启+续跑 | `tests/tgview_api/test_acceptance_roads_heal_contract.py::test_road_crash_supervisor_restarts_and_queue_continues` | `pytest tests/tgview_api/test_roads_factory.py tests/tgview_api/test_roads_heal.py`（K2） | REQ-7-1-K2 | ✅已映射（待实现后执行） |
+| 7 看门狗杀干净再拉起+封顶 | `tests/e2e/test_acceptance_watchdog.py::test_e2e_watchdog_kill_four_times_respawns_three_then_stops_and_alerts`<br>`tests/e2e/test_acceptance_watchdog.py::test_e2e_watchdog_pid_reuse_no_wrong_kill_and_healthy_no_action` | `pytest -m e2e tests/e2e/test_watchdog.py`（K8）<br>`pytest -m e2e`（K11） | REQ-7-1-K8 | ✅已映射（待实现后执行） |
+| 8 内存自保护自重启+phase 恢复 | `tests/tgview_api/test_acceptance_mem_guard.py::test_mem_guard_above_threshold_triggers_restart_and_phase_resume`<br>`tests/tgview_api/test_acceptance_mem_guard.py::test_mem_guard_below_6gb_threshold_no_restart` | `pytest tests/tgview_api/test_mem_guard.py`（K10） | REQ-7-1-K10 | ✅已映射（待实现后执行） |
+| 9 插队硬砍+状态一致 | `tests/tgview_api/test_acceptance_video_imgtxt_routing.py::test_manual_download_preempts_hard_cut_deletes_part_and_state_valid`<br>`tests/tgview_api/test_acceptance_video_imgtxt_routing.py::test_online_stream_uses_video_road_connection_not_browse`<br>`tests/e2e/test_acceptance_user_journey.py::test_e2e_user_journey_browse_cache_download_play_state_and_restart` | `pytest tests/tgview_api/test_video_road.py`（K5）<br>`pytest -m e2e tests/e2e/test_video_preempt.py`（K5） | REQ-7-1-K5 | ✅已映射（待实现后执行；按①门定案硬砍，非 REQ-7 §7 旧「收完当前步」文案） |
+| 10 kill -9 phase 恢复 | `tests/tgview_api/test_acceptance_journal_recovery.py::test_hard_kill_process_mid_drain_recovers_without_redownload`<br>`tests/tgview_api/test_acceptance_journal_recovery.py::test_kill_during_drain_no_rescan_and_promoted_not_redownloaded` | `pytest tests/tgview_api/`（K6，含 test_executor.py 回归）<br>`pytest tests/tgview_api/test_imgtxt_road.py`（K4）<br>`pytest -m e2e`（K11 + soak） | REQ-7-1-K6 + soak（K11） | ✅已映射（部分用例基于现有 executor，收集已绿） |
+| 11 drain/scan 幂等续跑 | `tests/tgview_api/test_acceptance_journal_recovery.py::test_scan_resume_from_cursor_and_idempotent_drain_mirror_minus_disk`<br>`tests/tgview_api/test_acceptance_journal_recovery.py::test_kill_during_drain_no_rescan_and_promoted_not_redownloaded`<br>`tests/tgview_api/test_acceptance_journal_recovery.py::test_v1_queue_json_backward_compatible_and_schema_preserved` | `pytest tests/tgview_api/`（K6）<br>`pytest tests/tgview_api/test_imgtxt_road.py`（K4） | REQ-7-1-K6 | ✅已映射（基于现有 executor 的用例收集已绿） |
+
+#### 4.1.1 REQ-7 §7 十条验收标准 → 验收用例对照（用例会话补充）
+
+| 验收标准（REQ-7 §7） | 验收用例（文件::函数，均在 tests/ 下） |
+|----------------------|----------------------------------------|
+| 1 连接数=3、第 4 次报错+停 | `tgview_api/test_acceptance_config_and_factory.py::test_factory_creates_three_slots_and_reuses_singletons`；`tgview_api/test_acceptance_config_and_factory.py::test_fourth_connection_errors_and_stops_factory`；`e2e/test_acceptance_user_journey.py::test_e2e_mixed_ui_and_download_load_never_creates_fourth_connection` |
+| 2 浏览在途=1；查新 15s 超时→本地+过期标记 | `tgview_api/test_acceptance_browse_contract.py::test_browse_concurrent_ui_requests_in_flight_one_fifo`；`tgview_api/test_acceptance_browse_contract.py::test_browse_check_new_timeout_15s_local_stale_and_queue_continues`；`tgview_api/test_acceptance_browse_contract.py::test_browse_fresh_check_merge_dedup_sorted_and_updates_mirror` |
+| 3 插队规则（按①门定案硬砍；见 §7 文案矛盾记录） | `tgview_api/test_acceptance_video_imgtxt_routing.py::test_manual_download_preempts_hard_cut_deletes_part_and_state_valid`；`tgview_api/test_acceptance_video_imgtxt_routing.py::test_online_stream_uses_video_road_connection_not_browse` |
+| 4 看门狗杀干净再拉起、30min 内第 4 次停+告警 | `e2e/test_acceptance_watchdog.py::test_e2e_watchdog_kill_four_times_respawns_three_then_stops_and_alerts`；`e2e/test_acceptance_watchdog.py::test_e2e_watchdog_pid_reuse_no_wrong_kill_and_healthy_no_action` |
+| 5 commit>6GB→干净边界自重启→phase 恢复不重扫不重下 | `tgview_api/test_acceptance_mem_guard.py::test_mem_guard_above_threshold_triggers_restart_and_phase_resume`；`tgview_api/test_acceptance_mem_guard.py::test_mem_guard_below_6gb_threshold_no_restart`；恢复面回归 `tgview_api/test_acceptance_journal_recovery.py::test_hard_kill_process_mid_drain_recovers_without_redownload` |
+| 6 路自愈：路崩→监督重启+退避自重连→队列续跑 | `tgview_api/test_acceptance_roads_heal_contract.py::test_road_crash_supervisor_restarts_and_queue_continues`；`tgview_api/test_acceptance_roads_heal_contract.py::test_reconnect_backoff_curve_5_10_30_60_capped` |
+| 7 soak commit 不棘轮+错误计数有界+零 429 风暴 | `e2e/test_acceptance_soak_and_perf.py::test_e2e_soak_two_channels_drain_commit_flat_no_429_storm` |
+| 8 C5 吞吐改前/改后实测留档（分片 4 vs 16） | `e2e/test_acceptance_soak_and_perf.py::test_e2e_c5_video_throughput_shard4_record_and_optional_threshold`；`tgview_api/test_acceptance_video_imgtxt_routing.py::test_video_download_part_concurrency_at_most_four` |
+| 9 数据保全：状态文件快照 diff 无破坏性变更 | `e2e/test_acceptance_user_journey.py::test_e2e_user_journey_browse_cache_download_play_state_and_restart`；`tgview_api/test_acceptance_journal_recovery.py::test_v1_queue_json_backward_compatible_and_schema_preserved`；`tgview_api/test_acceptance_journal_recovery.py::test_kill_during_drain_no_rescan_and_promoted_not_redownloaded` |
+| 10 容器上限/_Pipe 背压/日志轮转/bulk 增量 | `tgview_api/test_acceptance_resource_caps.py::test_dl_locks_container_bounded`；`tgview_api/test_acceptance_resource_caps.py::test_fills_entries_released_after_stream_finish`；`tgview_api/test_acceptance_resource_caps.py::test_pipe_backpressure_blocks_writer_when_client_paused`；`tgview_api/test_acceptance_resource_caps.py::test_log_rotation_50mb_and_keep_3`；`tgview_api/test_acceptance_resource_caps.py::test_bulk_index_incremental_no_full_rescan_no_missed_change` |
+
+> 公共辅助（非测试文件，不占开发测试名）：`tests/tgview_api/_acceptance_support.py`（假 TG 客户端、临时 TGVIEW_CACHE 隔离、
+> 未冻结内部符号候选适配表 CANDIDATES）。用例编写中发现的文档歧义/未冻结项已汇总回报用例会话报告，交阿垚决策。
 
 ## 5. 对现有功能的影响评估（必填）
 
@@ -248,3 +271,4 @@ server.py（单进程，薄入口：读配置 + 起 uvicorn）
 |------|----------|--------------|----------|
 | 2026-12-28 | REQ-7-1 初稿落盘 | 阿垚①门定案 + 口述（REQ-7 §1）+ BUG-2 | — |
 | 2026-12-28 | ②设计确认通过（5 个代拟设计点认可：模块布局 / _stale additive / bulk mtime 增量 / 降级策略 / 任务预估）；进任务拆解 | 阿垚②确认 2026-12-28 | — |
+| 2026-12-28 | §4.1 覆盖映射填全（验收用例已写，用例会话） | 用例会话 | — |
