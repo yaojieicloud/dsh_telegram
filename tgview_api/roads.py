@@ -301,6 +301,7 @@ class Road:
         self._thread = None
         self._current = None               # (job, task)
         self._preempting = False
+        self._wake = asyncio.Event()
         self.consecutive_429 = 0
         self.halt_requested = False
         self.last_error = ""
@@ -346,6 +347,7 @@ class Road:
             else:
                 self._queue.append(job)
             self._cond.notify()
+        self._wake_up()
         if front:
             self._preempt_bg()
         return fut
@@ -426,6 +428,7 @@ class Road:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         self._loop = loop
+        self._wake = asyncio.Event()     # Event 绑定首次 wait 的 loop：线程重启必须重建
         try:
             loop.run_until_complete(self._main())
         except RuntimeError as exc:
@@ -590,14 +593,25 @@ class Road:
                 if pick is not None:
                     self._queue.remove(pick)
                     return pick
-            # 队列空或全是被门控的 bg 任务：等新任务 / 门开，短暂轮询
+            # 队列空或全是被门控的 bg 任务：等新任务 / 门开（事件唤醒，不轮询）
             if self._state not in ("halted",):
                 self._set("idle")
+            self._wake.clear()
             try:
-                await self._sleep(0.2)
+                await asyncio.wait_for(self._wake.wait(), 0.5)
+            except asyncio.TimeoutError:
+                pass
             except asyncio.CancelledError:
                 return None
         return None
+
+    def _wake_up(self):
+        loop = self._loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(self._wake.set)
+            except RuntimeError:
+                pass
 
     def _ensure_supervisor(self):
         fn = getattr(self, "_supervisor_check", None)
@@ -727,6 +741,7 @@ class RoadManager:
         for r in self.roads.values():
             with r._cond:
                 r._cond.notify_all()
+            r._wake_up()
         log.info("[roads] cache_stopped=%s（只拦两条缓存路的后台任务，手动/播放/浏览照走）", flag)
 
     # ---- 生命周期 ----
@@ -831,3 +846,93 @@ class RoadManager:
                 "queues": {n: r.qsize() for n, r in self.roads.items()},
                 "reconnects": {n: r.reconnects for n, r in self.roads.items()},
                 "consecutive_429": {n: r.consecutive_429 for n, r in self.roads.items()}}
+
+
+# =====================================================================
+# 浏览路（REQ-7-1-3）：查新 → 取新 → 合并本地 → 返回（rows, stale）
+# =====================================================================
+class BrowseResult:
+    """浏览路内部结果：rows 恒为消息行列表；stale=True 表示查新失败/超时，返回的是本地镜像。
+    app.py 把 stale 映射为响应头 X-Tgview-Stale: 1，body 仍为纯 JSON 数组。"""
+
+    __slots__ = ("rows", "stale", "error")
+
+    def __init__(self, rows, stale=False, error=""):
+        self.rows = rows
+        self.stale = bool(stale)
+        self.error = error
+
+    def __iter__(self):
+        return iter((self.rows, self.stale))
+
+    def __repr__(self):
+        return "BrowseResult(rows=%d, stale=%s, error=%r)" % (len(self.rows), self.stale, self.error)
+
+
+def merge_message_rows(old_rows, new_rows, cap=3000):
+    """镜像合并：按 id 去重（新行覆盖旧行，但新行缺引用时保留旧引用）、按 id 升序、截尾 cap。
+    幂等：同样新行合并两次结果不变。"""
+    old = {r["id"]: dict(r) for r in (old_rows or [])}
+    for r in new_rows or []:
+        nr = dict(r)
+        orow = old.get(nr["id"])
+        if orow and not nr.get("quote") and orow.get("quote"):
+            nr["quote"] = orow["quote"]
+        old[nr["id"]] = nr
+    return [old[k] for k in sorted(old)][-cap:]
+
+
+def select_page(rows, limit, before=None):
+    """UI 要的那一页：before 给定取更早的 limit 条；否则取最新 limit 条。空镜像 → []。"""
+    rows = list(rows or [])
+    if before:
+        try:
+            b = int(before)
+            rows = [r for r in rows if r["id"] < b]
+        except (TypeError, ValueError):
+            pass
+    return rows[-limit:] if limit and limit > 0 else rows
+
+
+def browse_check(manager, fetch_new, fallback, *, timeout=None, label="browse"):
+    """浏览路统一入口：fetch_new(client) 经浏览路队列执行（在途=1 严格排队；超时 = 查新失败）。
+    成功 → (结果, False)；失败/超时/路不可用 → (fallback(), True)。fallback 由调用方给本地镜像。
+    绝不抛 failed 哨兵：零缓存的 fallback 返回 []。"""
+    t = config.STALE_CHECK_TIMEOUT_S if timeout is None else timeout
+    try:
+        res = manager.call_sync("browse", fetch_new, timeout=t, bg=False, label=label)
+        return res, False
+    except Exception as exc:
+        log.info("[browse] 查新失败（%s: %s）→ 回落本地镜像 + stale", type(exc).__name__, str(exc)[:100])
+        return fallback(), True
+
+
+def browse_messages(manager, cid, mkey, *, limit, before=None, fetch_new, row_of,
+                    mirror_load, mirror_save, timeout=None):
+    """/messages 的浏览路逻辑。
+
+    fetch_new(client) → (msgs, quotes) 或 msgs；row_of(msg, quote) → 行。
+    本地镜像优先兜底：查新成功则合并写回镜像并返回合并后的那一页；失败返回本地那一页 + stale。
+    """
+    def _local():
+        return select_page((mirror_load(cid).get("msgs") or {}).get(mkey) or [], limit, before)
+
+    def _job(client):
+        async def _run():
+            got = await fetch_new(client)
+            if isinstance(got, tuple):
+                msgs, quotes = got
+            else:
+                msgs, quotes = list(got), [None] * len(got)
+            return [row_of(m, q) for m, q in zip(msgs, quotes)]
+        return _run()
+
+    rows, stale = browse_check(manager, _job, _local, timeout=timeout, label="messages-%s" % mkey)
+    if not stale:
+        mir = mirror_load(cid)
+        store = mir.setdefault("msgs", {}) if isinstance(mir, dict) else {}
+        store[mkey] = merge_message_rows(store.get(mkey) or [], rows)
+        mir["msgs"] = store
+        mirror_save(cid, mir)
+        rows = select_page(store[mkey], limit, before)
+    return BrowseResult(rows, stale)
