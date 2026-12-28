@@ -133,9 +133,10 @@ def test_road_thread_crash_supervisor_restarts_and_queue_continues():
 
         bad = m.submit("imgtxt", crash, bg=False)
         after = m.submit("imgtxt", _ok("after-crash"), bg=False)
-        wait_until(lambda: not m.roads["imgtxt"].alive, timeout=5, what="路线程死亡")
-        wait_until(lambda: m.roads["imgtxt"].alive, timeout=5, what="监督重启路线程")
+        # 监督重启的证据：重启计数 + 排队任务续跑（看门 0.1s 即拉起，不去赌"观察到死亡"的窗口）
+        wait_until(lambda: m.roads["imgtxt"].restarts >= 1, timeout=10, what="监督重启路线程")
         assert after.result(timeout=10) == "after-crash"
+        wait_until(lambda: m.roads["imgtxt"].alive, timeout=10, what="路线程存活")
         assert f.live_count() == 3, "重启后槽内换人，活连接仍为 3"
         assert f.built == 4
         old_img = [c for c in built if c.tag.startswith("imgtxt-")]

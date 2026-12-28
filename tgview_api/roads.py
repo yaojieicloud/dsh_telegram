@@ -324,6 +324,7 @@ class Road:
         self.halt_requested = False
         self.last_error = ""
         self.reconnects = 0
+        self.restarts = 0
         self.jobs_done = 0
         self._backoff_at = 0
 
@@ -422,6 +423,7 @@ class Road:
         """路线程崩了由监督者调用：旧 loop 已死，槽内 client 绑在死 loop 上 → 标断换人后重起。"""
         if self.alive:
             return False
+        self.restarts += 1
         log.error("[road:%s] 路线程已死，监督重启（槽内换人 + 退避重连，队列续跑）", self.name)
         self.factory.mark_broken(self.name)
         old_loop = self._loop
@@ -461,16 +463,19 @@ class Road:
         self._loop = loop
         self._wake = asyncio.Event()     # Event 绑定首次 wait 的 loop：线程重启必须重建
         try:
-            loop.run_until_complete(self._main())
-        except RuntimeError as exc:
-            if "stopped before Future completed" not in str(exc):   # 正常停机（loop.stop）不算异常
-                log.error("[road:%s] 路线程异常退出 %s: %s", self.name, type(exc).__name__, exc)
+            # run_forever + 完成回调停 loop：job 内 loop.stop()（线程级崩溃注入）或正常退出都能干净收尾
+            main_task = asyncio.ensure_future(self._main())
+            main_task.add_done_callback(lambda _t: loop.stop())
+            loop.run_forever()
+            if main_task.done() and not main_task.cancelled():
+                main_task.exception()   # 取出异常避免 "never retrieved"（异常已在 _main 内记录）
         except asyncio.CancelledError:
             pass                                   # 停机 / 收尾：_main 被取消属正常
         except Exception as exc:
             log.error("[road:%s] 路线程异常退出 %s: %s", self.name, type(exc).__name__, exc)
         finally:
             self._current = None
+            self._stopping = True              # 收尾期的 cancel 必须让 _main 退出（不能被当作任务级取消消化）
             try:
                 pending = asyncio.all_tasks(loop)
                 for t in pending:
@@ -535,16 +540,19 @@ class Road:
             else:
                 result = await task
         except asyncio.CancelledError:
-            # 插队硬砍：未完成文件不转正，由 on_cancel 清残件；外部取消（停机/收尾）必须继续上抛
-            if not self._preempting:
+            # 三种来源：插队硬砍（_preempting）/ 单任务取消（future.cancel 联动）/ 停机（_stopping）。
+            # 前两者就地消化继续服务；只有停机才上抛让 _main 退出。
+            if self._stopping:
                 if not job.fut.done():
                     job.fut.set_exception(RoadUnavailable("road %s cancelled" % self.name))
                 self._current = None
                 raise
+            preempted = self._preempting
             self._preempting = False
             self._safe_on_cancel(job)
             if not job.fut.done():
-                job.fut.set_exception(RoadPreempted("preempted by front insert"))
+                job.fut.set_exception(RoadPreempted("preempted by front insert" if preempted
+                                                    else "job cancelled by caller"))
             self._set("idle")
         except asyncio.TimeoutError:
             task.cancel()

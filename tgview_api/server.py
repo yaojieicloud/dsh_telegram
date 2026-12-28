@@ -43,7 +43,8 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 # 执行核心（REQ-1 重造）：同目录模块；脚本方式运行时 sys.path 含本目录
 from executor import QueueExecutor, download_media_unified, _sniff_ext
 # 常量单源（REQ-7-1-1）：端口 / 路径 / 冻结限额全部从 config 读取，本文件不再散落定义
-from config import PORT, SKILL_SESSION, CACHE, CACHE_REAL, VIDEO_PARTS
+from config import (PORT, SKILL_SESSION, CACHE, CACHE_REAL, VIDEO_PARTS,
+                    WATCHDOG_STATE_JSON)
 
 AVATARS = os.path.join(CACHE, "avatars")
 STREAM_DIR = os.path.join(CACHE, "streams")
@@ -1985,7 +1986,7 @@ EXECUTOR = QueueExecutor(
 
 def _queue_snapshot_v2():
     """/queue 响应组装：执行器快照（v2 状态机 + run 计数摊平，v1 老条目回退兼容）
-    + v1 附加字段（cache_gb / last_scan）。"""
+    + v1 附加字段（cache_gb / last_scan）+ REQ-7 冻结字段（roads / watchdog / cache_stopped）。"""
     snap = EXECUTOR.snapshot()
     snap["cache_gb"] = _cache_footprint_gb()
     rep = None
@@ -1997,7 +1998,34 @@ def _queue_snapshot_v2():
     snap["last_scan"] = ({k: rep.get(k) for k in
                           ("ts", "scanned", "invalid", "deleted", "bytes_freed")}
                          if rep else None)
+    snap.update(_queue_frozen_fields())
     return snap
+
+
+def _queue_frozen_fields():
+    """REQ-7 /queue 冻结字段（设计 §3.4）：roads 三 key 五枚举 / watchdog ok|halted / cache_stopped 布尔。"""
+    return {"roads": ROADS.states(), "watchdog": _watchdog_state(), "cache_stopped": bool(ROADS.cache_stopped)}
+
+
+def _watchdog_state():
+    """看门狗状态由宿主 index.js 落盘（watchdog-state.json）；没有文件 = 正常值守。"""
+    try:
+        with open(WATCHDOG_STATE_JSON, encoding="utf-8-sig") as f:
+            st = json.load(f).get("state")
+        return st if st in ("ok", "halted") else "ok"
+    except Exception:
+        return "ok"
+
+
+def _queue_set_cache_stopped(flag):
+    """/queue stop|start 语义（F-5a）：只停两条缓存路的后台消费——路队列 bg 任务门控 + 执行器停止派发；
+    手动下载（队首插队）、在线播放与浏览照走。"""
+    ROADS.set_cache_stopped(flag)
+    if flag:
+        EXECUTOR.stop()
+    else:
+        EXECUTOR.start()
+    return bool(ROADS.cache_stopped)
 
 
 
@@ -3366,9 +3394,9 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "pause":
                 EXECUTOR.pause()
             elif action == "stop":
-                EXECUTOR.stop()
+                _queue_set_cache_stopped(True)
             elif action == "start":
-                EXECUTOR.start()
+                _queue_set_cache_stopped(False)
             elif action == "clear_done":
                 EXECUTOR.clear_done()
             elif action == "scan":

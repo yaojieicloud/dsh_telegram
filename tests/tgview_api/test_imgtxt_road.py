@@ -65,12 +65,13 @@ class MediaClient(FakeClient):
     """带媒体行为的假客户端：get_messages(ids=) / 翻页 / download_media 真实落盘。
     pages：按 offset_id 给页的脚本 {None|offset: [msgs]}（无状态，多个执行器可重复翻）。"""
 
-    def __init__(self, tag, msgs, pages=None):
+    def __init__(self, tag, msgs, pages=None, delay=0.0):
         super().__init__(tag)
         self.msgs = {m.id: m for m in msgs}
         self.pages = dict(pages or {})
         self.downloads = []                  # (mid, thread_id)
         self.page_calls = []
+        self.delay = delay                   # 下载前睡（制造可 kill 的排水窗口）
 
     async def get_messages(self, peer, ids=None, **kw):
         if ids is not None:
@@ -87,6 +88,8 @@ class MediaClient(FakeClient):
         return list(page)
 
     async def download_media(self, msg, file=None, **kw):
+        if self.delay:
+            await asyncio.sleep(self.delay)
         path = file + ".jpg"
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
@@ -95,11 +98,11 @@ class MediaClient(FakeClient):
         return path
 
 
-def make_media_connect(msgs, pages):
+def make_media_connect(msgs, pages, delay=0.0):
     built = []
 
     async def connect(road):
-        c = MediaClient("%s-%d" % (road, len(built)), msgs, pages if road == "imgtxt" else None)
+        c = MediaClient("%s-%d" % (road, len(built)), msgs, pages if road == "imgtxt" else None, delay=delay)
         built.append(c)
         return c
     connect.built = built
