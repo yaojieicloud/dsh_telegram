@@ -42,17 +42,9 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 
 # 执行核心（REQ-1 重造）：同目录模块；脚本方式运行时 sys.path 含本目录
 from executor import QueueExecutor, download_media_unified
+# 常量单源（REQ-7-1-1）：端口 / 路径 / 冻结限额全部从 config 读取，本文件不再散落定义
+from config import PORT, SKILL_SESSION, CACHE, CACHE_REAL
 
-PORT = 35999
-HERE = os.path.dirname(os.path.abspath(__file__))
-SKILL_SESSION = r"C:\Users\Yaojie\.dsh\skills\tg-download\session.txt"
-# 缓存根目录：env TGVIEW_CACHE 优先（宿主注入），默认写死 D 盘绝对路径。
-# 2026-12-27 阿垚决策：不再跟随 HERE 回退——曾经插件/仓库/手动三种拉起方式
-# 各自落到不同 cache 目录，queue/scope/镜像看起来全"丢"了。写死默认后
-# 无论谁拉起、从哪拉起都读写同一目录；TGVIEW_CACHE 仅作显式覆盖。
-DEFAULT_CACHE = r"D:\dsh-tgview-cache"
-CACHE = os.path.abspath(os.environ.get("TGVIEW_CACHE") or DEFAULT_CACHE)
-CACHE_REAL = os.path.realpath(CACHE)
 AVATARS = os.path.join(CACHE, "avatars")
 STREAM_DIR = os.path.join(CACHE, "streams")
 DOWNLOADS_JSON = os.path.join(CACHE, "downloads.json")
