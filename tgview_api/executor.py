@@ -779,7 +779,7 @@ class QueueExecutor:
 
     def __init__(self, *, loop, journal_path, mirror_dir, bulk_root,
                  client_factory, peer_factory, pager,
-                 list_topics=None, verify=None, banned=None, log=None,
+                 list_topics=None, verify=None, banned=None, video_downloader=None, log=None,
                  video_min=DEFAULT_VIDEO_MIN, hb_timeout=DEFAULT_HB_TIMEOUT,
                  poll_s=5.0, corpse_grace_s=60.0, stop_grace_s=30.0,
                  dispatch_tick=2.0, rpc_timeout=90.0, idle_timeout=120.0,
@@ -795,6 +795,9 @@ class QueueExecutor:
         self.list_topics = list_topics or (lambda client, peer: [])
         self.verify = verify or _verify_default
         self._banned = banned or (lambda cid: False)
+        # drain 视频 lane 的分片并行下载（app 注入 _download_video_cached 适配，跟手动/播放一条路）；
+        # None 时回落 download_media_unified 单流（大视频会撞路 job 90s 超时）
+        self._video_downloader = video_downloader
         self._ext_log = log or (lambda msg: None)
         self._logs = deque(maxlen=300)
         self.hb_timeout = float(hb_timeout)
@@ -1207,12 +1210,19 @@ class QueueExecutor:
                     continue
                 await self._pace(ctx, *(self.pace_vid if is_video else self.pace_img))
                 self._log("[%s] %s · 开始缓存…" % (m.id, title[:24]))
-                path = await download_media_unified(
-                    client, m, base, verify=self.verify,
-                    idle_timeout=self.idle_timeout, poll=2.0,
-                    # 注意：download_media_unified 回调带字节数参数（on_progress(sz)），
-                    # lambda 必须收参——0 参 lambda 会 TypeError 被吞，下载期心跳断档
-                    on_progress=lambda *_a: self.journal.touch_hb(qid))
+                if is_video and self._video_downloader is not None:
+                    # 视频走分片并行（_download_video_cached 标准，跟手动/播放一条路）：
+                    # 大视频分片拉、全带宽、90s 路 job 封顶内下完，不再单流超时
+                    path = await self._video_downloader(
+                        client, m, base, self.verify,
+                        lambda *_a: self.journal.touch_hb(qid))
+                else:
+                    path = await download_media_unified(
+                        client, m, base, verify=self.verify,
+                        idle_timeout=self.idle_timeout, poll=2.0,
+                        # 注意：download_media_unified 回调带字节数参数（on_progress(sz)），
+                        # lambda 必须收参——0 参 lambda 会 TypeError 被吞，下载期心跳断档
+                        on_progress=lambda *_a: self.journal.touch_hb(qid))
                 sz = os.path.getsize(path) if path else 0
                 self.journal.unit_done(qid, "vids" if is_video else "imgs")
                 self._log("[%s] %s · 缓存完成（%s）" % (m.id, title[:24], _fmt_sz(sz)))

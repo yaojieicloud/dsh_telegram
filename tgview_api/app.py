@@ -1590,6 +1590,14 @@ async def _download_video_cached(cl, msg, base, verify, progress_callback=None):
     return target
 
 
+async def _queue_video_downloader(client, msg, base, verify, on_progress):
+    """drain 视频 lane 的分片并行下载适配：复用 _download_video_cached 标准（跟手动下载/在线播放
+    一条路，缓存视频与下载视频归一）。on_progress 刷心跳——_download_video_cached 的
+    progress_callback(written, size) 取 written 回调给执行器心跳。"""
+    return await _download_video_cached(client, msg, base, verify,
+                                        progress_callback=lambda w, _s: on_progress(w))
+
+
 def _remove_cached_part(base):
     """硬砍/失败清残件：.part 及并行引擎可能落的同名族，不转正。"""
     for ext in _MEDIA_EXTS:
@@ -2249,6 +2257,7 @@ EXECUTOR = QueueExecutor(
     list_topics=_queue_list_topics,
     verify=_verify_media,
     banned=lambda cid: int(cid) in _banned(),
+    video_downloader=_queue_video_downloader,
     **_pace_kw,
 )
 
